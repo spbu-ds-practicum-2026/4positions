@@ -1,0 +1,20 @@
+{
+  "vnodes_per_shard": 100,
+  "shards": {
+    "shard_1": {
+      "master_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5433/timebook_shard_1",
+      "replica_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5443/timebook_shard_1",
+      "write_enabled": true
+    },
+    "shard_2": {
+      "master_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5434/timebook_shard_2",
+      "replica_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5444/timebook_shard_2",
+      "write_enabled": true
+    },
+    "shard_3": {
+      "master_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5435/timebook_shard_3",
+      "replica_dsn": "postgresql://timebook_user:YOUR_PASSWORD@127.0.0.1:5445/timebook_shard_3",
+      "write_enabled": true
+    }
+  }
+}

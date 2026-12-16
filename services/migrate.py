@@ -1,0 +1,172 @@
+import argparse
+import time
+from pathlib import Path
+import psycopg
+from psycopg.rows import dict_row
+
+if __package__:
+    from .hashing import load_cluster_config
+else:
+    from hashing import load_cluster_config
+
+
+def wait_for_active_reservations(
+    conn,
+    res_id: int,
+    poll_interval: float = 0.2,
+    timeout: float = 35.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with conn.cursor(row_factory=dict_row) as cur:
+            row = cur.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM slot_seats
+                WHERE res_id = %s
+                  AND state = 'reserved'
+                  AND (reserved_until IS NULL OR reserved_until > CURRENT_TIMESTAMP)
+                """,
+                (res_id,),
+            ).fetchone()
+        if not row or int(row["cnt"]) == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Active reservation timeout for resource {res_id}")
+        time.sleep(poll_interval)
+
+
+def migrate_resource(source_dsn: str, target_dsn: str, res_id: int) -> None:
+    with psycopg.connect(source_dsn) as src_conn, psycopg.connect(target_dsn) as dst_conn:
+        src_conn.execute("UPDATE resources SET migrating = TRUE WHERE res_id = %s", (res_id,))
+        src_conn.commit()
+
+        wait_for_active_reservations(src_conn, res_id)
+
+        with src_conn.cursor(row_factory=dict_row) as s_cur:
+            res = s_cur.execute("SELECT * FROM resources WHERE res_id = %s", (res_id,)).fetchone()
+            if not res:
+                raise ValueError(f"Resource {res_id} not found in source shard")
+            seats = s_cur.execute(
+                "SELECT * FROM slot_seats WHERE res_id = %s ORDER BY seat_no",
+                (res_id,),
+            ).fetchall()
+            bookings = s_cur.execute(
+                "SELECT * FROM bookings WHERE res_id = %s ORDER BY booking_id",
+                (res_id,),
+            ).fetchall()
+            idem_rows = s_cur.execute(
+                "SELECT * FROM idempotency_keys WHERE resource_id = %s",
+                (res_id,),
+            ).fetchall()
+
+        with dst_conn.cursor() as d_cur:
+            d_cur.execute(
+                """
+                INSERT INTO resources (res_id, title, slot_date, slot_time, capacity, migrating)
+                VALUES (%s, %s, %s, %s, %s, FALSE)
+                ON CONFLICT (res_id) DO NOTHING
+                """,
+                (res["res_id"], res["title"], res["slot_date"], res["slot_time"], res["capacity"]),
+            )
+            for seat in seats:
+                d_cur.execute(
+                    """
+                    INSERT INTO slot_seats
+                        (res_id, seat_no, state, reserved_by_user, reserved_request_id, reserved_until, booked_by_user, booking_id)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (res_id, seat_no) DO NOTHING
+                    """,
+                    (
+                        seat["res_id"],
+                        seat["seat_no"],
+                        seat["state"],
+                        seat["reserved_by_user"],
+                        seat["reserved_request_id"],
+                        seat["reserved_until"],
+                        seat["booked_by_user"],
+                        seat["booking_id"],
+                    ),
+                )
+            for booking in bookings:
+                d_cur.execute(
+                    """
+                    INSERT INTO bookings (booking_id, res_id, seat_no, user_id, status, created_at, updated_at)
+                    OVERRIDING SYSTEM VALUE
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT DO NOTHING
+                    """,
+                    (
+                        booking["booking_id"],
+                        booking["res_id"],
+                        booking["seat_no"],
+                        booking["user_id"],
+                        booking["status"],
+                        booking["created_at"],
+                        booking["updated_at"],
+                    ),
+                )
+            d_cur.execute(
+                """
+                SELECT setval(
+                    pg_get_serial_sequence('bookings', 'booking_id'),
+                    COALESCE((SELECT MAX(booking_id) FROM bookings), 1),
+                    true
+                )
+                """
+            )
+            for idem in idem_rows:
+                d_cur.execute(
+                    """
+                    INSERT INTO idempotency_keys
+                        (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, retry_after, updated_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                    ON CONFLICT (request_id) DO NOTHING
+                    """,
+                    (
+                        idem["request_id"],
+                        idem["operation"],
+                        idem["resource_id"],
+                        idem["user_id"],
+                        idem["request_hash"],
+                        idem["state"],
+                        idem["status_code"],
+                        idem["response_body"],
+                        idem["retry_after"],
+                        idem["updated_at"],
+                    ),
+                )
+        dst_conn.commit()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--config", type=Path, required=True)
+    parser.add_argument("--resource-id", type=int, required=True)
+    args = parser.parse_args()
+
+    ring, endpoints = load_cluster_config(args.config)
+    target_shard = ring.get_shard(args.resource_id)
+    target_dsn = endpoints[target_shard].master_dsn
+
+    source_shard = None
+    for shard_id, ep in endpoints.items():
+        if shard_id == target_shard:
+            continue
+        with psycopg.connect(ep.master_dsn) as conn:
+            row = conn.execute("SELECT 1 FROM resources WHERE res_id = %s", (args.resource_id,)).fetchone()
+            if row:
+                source_shard = shard_id
+                break
+
+    if not source_shard:
+        print("Resource not in another shard")
+        return 0
+
+    migrate_resource(endpoints[source_shard].master_dsn, target_dsn, args.resource_id)
+    print(f"Migrated resource {args.resource_id} from {source_shard} to {target_shard}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
