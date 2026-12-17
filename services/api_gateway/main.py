@@ -1,5 +1,7 @@
 """Самостоятельный API Gateway TimeBook. Запуск: python main.py."""
 import os
+from math import ceil
+from time import monotonic
 from contextlib import asynccontextmanager, AsyncExitStack
 from itertools import cycle
 from pathlib import Path
@@ -50,6 +52,27 @@ def create_app(public_key=None, auth_url=None, timebook_urls=None, transport=Non
             yield
 
     app = FastAPI(title='TimeBook API Gateway', lifespan=lifespan)
+    limit = int(os.getenv('RATE_LIMIT_PER_MINUTE', '120'))
+    if limit < 1:
+        raise ValueError('RATE_LIMIT_PER_MINUTE должен быть положительным.')
+    counts = {}
+    window_end = monotonic() + 60
+
+    @app.middleware('http')
+    async def limit_requests(request: Request, call_next):
+        nonlocal window_end
+        now = monotonic()
+        if now >= window_end:
+            counts.clear()
+            window_end = now + 60
+        peer = request.client.host if request.client else None
+        count = counts.get(peer, 0)
+        if count >= limit:
+            return JSONResponse(status_code=429, content={'detail': 'rate_limit_exceeded'},
+                                headers={'Retry-After': str(ceil(window_end - now)), 'Cache-Control': 'no-store'})
+        counts[peer] = count + 1
+        return await call_next(request)
+
     app.add_exception_handler(RequestValidationError, safe_validation_error)
     bearer = HTTPBearer(auto_error=False)
 
@@ -104,12 +127,16 @@ def create_app(public_key=None, auth_url=None, timebook_urls=None, transport=Non
     async def resources(request: Request, user_id: UserID):
         return await forward(request, '/resources', user_id=user_id)
 
+    @app.get('/api/resources/{resource_id}/schedule')
+    async def schedule(request: Request, resource_id: PositiveID, user_id: UserID):
+        return await forward(request, f'/resources/{resource_id}/schedule', user_id=user_id)
+
     @app.post('/booking', status_code=201, include_in_schema=False)
     @app.post('/api/bookings', status_code=201)
     async def book(request: Request, body: CreateBooking, user_id: UserID):
         # usr_id comes exclusively from a verified JWT, never from client JSON.
         return await forward(request, '/booking', method='POST', user_id=user_id,
-                             body={'res_id': body.resource_id, 'usr_id': user_id,
+                             body={'res_id': body.resource_id, 'slot_id': body.slot_id, 'usr_id': user_id,
                                    'request_id': body.request_id})
 
     @app.post('/booking/{booking_id}/cancel', include_in_schema=False)

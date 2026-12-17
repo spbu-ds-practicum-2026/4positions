@@ -58,7 +58,7 @@ def test_catalog_round_robin(setup, key):
     assert all(r.url.path == '/resources' for r in seen)
 
 
-@pytest.mark.parametrize('method,path', [('GET','/api/resources'), ('POST','/api/bookings'), ('POST','/api/bookings/42/cancel')])
+@pytest.mark.parametrize('method,path', [('GET','/api/resources'), ('GET','/api/resources/7/schedule'), ('POST','/api/bookings'), ('POST','/api/bookings/42/cancel')])
 def test_no_token(setup, method, path):
     c, seen = setup
     kwargs = {'json': {'resource_id': 7, 'request_id': 'example'}} if method == 'POST' else {}
@@ -79,10 +79,10 @@ def test_wrong_signature(setup):
 def test_book_cancel(setup,key):
     import json
     c,seen=setup; h={**headers(key), 'X-User-ID':'999'}
-    body={'resource_id':7,'request_id':'opaque-request-001'}
+    body={'resource_id':7,'slot_id':70,'request_id':'opaque-request-001'}
     assert c.post('/api/bookings',headers=h,json=body).status_code==201
     assert seen[-1].url.path == '/booking'
-    assert json.loads(seen[-1].content)=={'res_id':7,'usr_id':7,'request_id':body['request_id']}
+    assert json.loads(seen[-1].content)=={'res_id':7,'slot_id':70,'usr_id':7,'request_id':body['request_id']}
     assert seen[-1].headers['X-User-ID']=='7' and 'Authorization' not in seen[-1].headers
     cancel={'resource_id':7,'request_id':str(uuid4())}
     assert c.post('/api/bookings/42/cancel',headers=h,json=cancel).status_code==200
@@ -90,7 +90,7 @@ def test_book_cancel(setup,key):
     assert json.loads(seen[-1].content)==cancel and seen[-1].headers['X-User-ID']=='7'
 
 
-@pytest.mark.parametrize('body',[{'resource_id':7}, {'resource_id':0,'request_id':'a'}, {'resource_id':7,'request_id':' '}, {'resource_id':7,'request_id':'a','usr_id':999}, {'resource_id':7,'request_id':'a','user_id':999}])
+@pytest.mark.parametrize('body',[{'resource_id':7,'request_id':'a'}, {'resource_id':7,'slot_id':70}, {'resource_id':7,'slot_id':0,'request_id':'a'}, {'resource_id':0,'slot_id':70,'request_id':'a'}, {'resource_id':7,'slot_id':70,'request_id':' '}, {'resource_id':7,'slot_id':70,'request_id':'a','usr_id':999}, {'resource_id':7,'slot_id':70,'request_id':'a','user_id':999}])
 def test_booking_validation(setup,key,body):
     c,seen=setup
     assert c.post('/api/bookings',headers=headers(key),json=body).status_code==422 and not seen
@@ -98,22 +98,58 @@ def test_booking_validation(setup,key,body):
 
 def test_removed_routes(setup,key):
     c,seen=setup
-    for path in ['/bookings/history','/api/bookings/history','/coaches','/api/resources/7/schedule']:
+    for path in ['/bookings/history','/api/bookings/history','/coaches']:
         assert c.get(path,headers=headers(key)).status_code==404
     assert not seen
+
+
+def test_schedule(key):
+    from mock_timebook import app as mock_app
+
+    with TestClient(create_app(key.public_key(), transport=httpx.ASGITransport(app=mock_app))) as gateway:
+        auth = headers(key)
+        response = gateway.get('/api/resources/7/schedule', headers=auth)
+        assert response.status_code == 200
+        slot = response.json()['slots'][0]
+        assert slot['free_seats'] == slot['capacity'] == 1
+        body = {'resource_id': 7, 'slot_id': slot['slot_id'], 'request_id': 'selected-slot'}
+        assert gateway.post('/api/bookings', headers=auth, json=body).status_code == 201
+        assert gateway.get('/api/resources/999/schedule', headers=auth).status_code == 404
+        assert gateway.get('/api/resources/0/schedule', headers=auth).status_code == 422
+
+
+def test_rate_limit(key, monkeypatch):
+    monkeypatch.setenv('RATE_LIMIT_PER_MINUTE', '1')
+    monkeypatch.setattr('main.monotonic', lambda: 10)
+    seen = []
+
+    def upstream(request):
+        seen.append(request.url.path)
+        return httpx.Response(200, json={})
+
+    transport = httpx.MockTransport(upstream)
+    with TestClient(create_app(key.public_key(), auth_transport=transport, transport=transport)) as gateway:
+        login = {'login': 'demo', 'password': 'Password123'}
+        assert gateway.post('/api/auth/login', json=login).status_code == 200
+        blocked = gateway.get('/api/resources', headers=headers(key))
+        assert blocked.status_code == 429
+        assert blocked.headers['Retry-After'] == '60'
+        assert seen == ['/auth/login']
+        monkeypatch.setattr('main.monotonic', lambda: 70)
+        assert gateway.get('/api/resources', headers=headers(key)).status_code == 200
 
 
 def test_short_aliases(setup,key):
     c,seen=setup
     assert c.get('/resources',headers=headers(key)).status_code==200
-    assert c.post('/booking',headers=headers(key),json={'resource_id':7,'request_id':'x'}).status_code==201
+    assert c.post('/booking',headers=headers(key),json={'resource_id':7,'slot_id':70,'request_id':'x'}).status_code==201
     assert c.post('/booking/42/cancel',headers=headers(key),json={'resource_id':7,'request_id':'y'}).status_code==200
 
 
 def test_pending_response(key):
     t=httpx.MockTransport(lambda req: httpx.Response(202,json={'status':'processing'},headers={'Retry-After':'2'}))
     with TestClient(create_app(key.public_key(),timebook_urls=['http://node'],transport=t)) as c:
-        r=c.post('/api/bookings',headers=headers(key),json={'resource_id':7,'request_id':'same'})
+        r=c.post('/api/bookings',headers=headers(key),json={'resource_id':7,'slot_id':70,'request_id':'same'})
         assert r.status_code==202 and r.json()=={'status':'processing'} and r.headers['Retry-After']=='2'
 
 def test_network_failure(key):
@@ -123,7 +159,7 @@ def test_network_failure(key):
     t=httpx.MockTransport(fail)
     with TestClient(create_app(key.public_key(),timebook_urls=['http://node1','http://node2'],transport=t,auth_transport=t)) as c:
         assert c.get('/api/resources',headers=headers(key)).status_code==503
-        r=c.post('/api/bookings',headers=headers(key),json={'resource_id':7,'request_id':str(uuid4())})
+        r=c.post('/api/bookings',headers=headers(key),json={'resource_id':7,'slot_id':70,'request_id':str(uuid4())})
         assert r.status_code==503 and r.json()['result']=='unknown' and r.json()['retry_with_same_request_id'] is True
         assert len(seen)==2  # нет скрытых повторов
         assert c.post('/auth/login',json={'login':'demo','password':'Password123'}).json()['detail']=='auth_service_unavailable'

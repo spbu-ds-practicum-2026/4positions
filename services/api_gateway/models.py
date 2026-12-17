@@ -24,7 +24,7 @@ class Operation(BaseModel):
     request_id: Annotated[str, StringConstraints(min_length=1, max_length=128, pattern=r'\S')]
 
 class CreateBooking(Operation):
-    pass
+    slot_id: Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 
 class CancelBooking(Operation):
     pass
@@ -58,7 +58,7 @@ def validation_message(field, kind):
         ('password','string_type'):'Пароль должен быть строкой.',
     }
     if (field, kind) in messages: return messages[field, kind]
-    if field in ('resource_id','res_id','booking_id'): return f'{field}: укажите положительное целое число.'
+    if field in ('resource_id','res_id','booking_id','slot_id'): return f'{field}: укажите положительное целое число.'
     if field == 'request_id': return 'Укажите непустой request_id длиной до 128 символов.'
     return 'Некорректное значение поля.'
 
@@ -67,7 +67,7 @@ async def safe_validation_error(request: Request, exc: RequestValidationError):
     for err in exc.errors():
         loc = err['loc']
         source = loc[0] if loc and loc[0] in ('body','path','query') else 'body'
-        field = loc[1] if len(loc)>1 and loc[1] in ('login','password','resource_id','res_id','booking_id','request_id') else 'body'
+        field = loc[1] if len(loc)>1 and loc[1] in ('login','password','resource_id','res_id','booking_id','slot_id','request_id') else 'body'
         errors.append({'loc':[source,field] if field != 'body' else [source],
                        'type':err['type'],'msg':validation_message(field,err['type'])})
     return JSONResponse(status_code=422, content={'detail':errors}, headers={'Cache-Control':'no-store'})
