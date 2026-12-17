@@ -24,7 +24,7 @@ class PostgresUsers:
     def initialize(self):
         self._query('''
             CREATE TABLE IF NOT EXISTS users (
-                user_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
                 login VARCHAR(64) NOT NULL UNIQUE,
                 password_hash TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -32,11 +32,15 @@ class PostgresUsers:
             );
         ''', fetch=False)
 
+    def find_id(self, login: str):
+        row = self._query('SELECT id FROM users WHERE login = %s', (login,))
+        return row[0] if row else None
+
     def create(self, login: str, password_hash: str):
         row = self._query('''INSERT INTO users (login, password_hash) VALUES (%s, %s)
-                              ON CONFLICT (login) DO NOTHING RETURNING user_id''',
+                              ON CONFLICT (login) DO NOTHING RETURNING id''',
                           (login, password_hash))
         return row[0] if row else None
 
     def find(self, login: str):
-        return self._query('SELECT user_id, password_hash FROM users WHERE login = %s', (login,))
+        return self._query('SELECT id, password_hash FROM users WHERE login = %s', (login,))

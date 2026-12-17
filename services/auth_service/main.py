@@ -67,6 +67,8 @@ def create_app(repository=None, private_key=None, ttl=None):
     @app.post('/auth/register', status_code=201, response_model=TokenResponse)
     def register(body: Credentials, response: Response):
         response.headers['Cache-Control'] = 'no-store'
+        if repository.find_id(body.login) is not None:
+            raise HTTPException(409, detail='login_taken')
         password_hash = hasher.hash(body.password.get_secret_value())
         user_id = repository.create(body.login, password_hash)
         if user_id is None:

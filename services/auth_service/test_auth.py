@@ -1,9 +1,11 @@
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from threading import Lock
 
 import jwt
+import httpx
 import pytest
 from argon2 import PasswordHasher
 from cryptography.hazmat.primitives.asymmetric import rsa
@@ -33,6 +35,10 @@ class MemoryUsers:
     def find(self, login):
         return self.rows.get(login)
 
+    def find_id(self, login):
+        row = self.find(login)
+        return row[0] if row else None
+
 
 @pytest.fixture(scope='module')
 def key():
@@ -59,9 +65,14 @@ def test_register_and_login(auth, key):
     assert login.status_code == 200 and verify_token(login.json()['access_token'], key.public_key()) == 1
 
 
-def test_duplicate(auth):
+def test_duplicate(auth, monkeypatch):
     client, _ = auth
     assert client.post('/auth/register', json=CREDS).status_code == 201
+
+    def unexpected_hash(*args):
+        pytest.fail('A known duplicate must be rejected before hashing')
+
+    monkeypatch.setattr(PasswordHasher, 'hash', unexpected_hash)
     assert client.post('/auth/register', json=CREDS).status_code == 409
 
 
@@ -113,6 +124,44 @@ def test_reject_tokens(key, mode):
 def test_issue_and_verify_token(key):
     token = issue_token(7, key, 1800)
     assert verify_token(token, key.public_key()) == 7
+
+
+def test_login_token_expiry(auth, key, monkeypatch):
+    client, _ = auth
+    assert client.post('/auth/register', json=CREDS).status_code == 201
+    response = client.post('/auth/login', json=CREDS)
+    assert response.status_code == 200
+    data = response.json()
+    token = data['access_token']
+    assert verify_token(token, key.public_key()) == data['user_id']
+    claims = jwt.decode(token, key.public_key(), algorithms=['RS256'], audience=AUDIENCE)
+    assert claims['exp'] - claims['iat'] == data['expires_in']
+
+    class ExpiryClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(claims['exp'], tz)
+
+    monkeypatch.setattr(jwt.api_jwt, 'datetime', ExpiryClock)
+    with pytest.raises(jwt.ExpiredSignatureError):
+        verify_token(token, key.public_key())
+
+
+@pytest.mark.skipif(not os.getenv('TEST_GATEWAY_URL'), reason='Requires the integrated test stack')
+def test_gateway_rejects_expired_login_token():
+    from uuid import uuid4
+
+    credentials = {**CREDS, 'login': 'expiry_' + uuid4().hex}
+    with httpx.Client(base_url=os.environ['TEST_GATEWAY_URL'], timeout=10) as client:
+        assert client.post('/api/auth/register', json=credentials).is_success
+        login = client.post('/api/auth/login', json=credentials)
+        assert login.status_code == 200
+        data = login.json()
+        assert 1 <= data['expires_in'] <= 30, 'Use a short JWT TTL on the test stack'
+        headers = {'Authorization': f"Bearer {data['access_token']}"}
+        assert client.get('/api/resources', headers=headers).status_code == 200
+        time.sleep(data['expires_in'])
+        assert client.get('/api/resources', headers=headers).status_code == 401
 
 
 def test_health(auth):
