@@ -324,7 +324,6 @@ class ShardRepository:
             raise ShardUnavailable(f"Shard {self.shard_id} writes disabled")
 
         req_lock = f"idem:{request_id}"
-        res_lock = f"res:{res_id}"
         try:
             with self._connect(self.master_dsn) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
@@ -344,7 +343,6 @@ class ShardRepository:
                             raise IdempotencyConflict("request_id reused for different payload")
                         return self._finalize_existing_idem(cur, idem)
 
-                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (res_lock,))
                     res = cur.execute(
                         "SELECT res_id, migrating FROM resources WHERE res_id = %s",
                         (res_id,),
