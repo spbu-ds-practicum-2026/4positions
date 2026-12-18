@@ -2,6 +2,7 @@
 import argparse
 import os
 from getpass import getpass
+from time import sleep
 from uuid import uuid4
 
 import httpx
@@ -15,6 +16,9 @@ MESSAGES = {
     'invalid_token': 'Сессия истекла или недействительна. Войдите снова.',
     'no_free_places': 'Свободных мест нет.',
     'already_booked': 'У вас уже есть бронь на этот слот.',
+    'idempotency_conflict': 'Этот идентификатор заявки уже использован для других данных.',
+    'missing_token': 'Сначала войдите в аккаунт.',
+    'rate_limit_exceeded': 'Слишком много запросов. Повторите позже.',
     'reservation_expired': 'Срок резерва истёк.',
     'resource_not_found': 'Тренировка не найдена.',
     'slot_not_found': 'Слот не найден.',
@@ -33,6 +37,7 @@ def request(client, method, path, *, token=None, body=None):
             print(reason)
             if booking and attempt == 0:
                 print('Повторяем заявку с исходным request_id.')
+                sleep(0.25 * 2**attempt)
                 continue
             if booking:
                 print('Результат бронирования неизвестен. Проверьте последнюю заявку в пункте 5.')
@@ -49,7 +54,8 @@ def request(client, method, path, *, token=None, body=None):
             data = {}
         if booking and attempt == 0 and (response.status_code == 504 or
                 (response.status_code == 503 and data.get('retry_with_same_request_id') is True)):
-            print('Gateway не получил результат. Повторяем заявку с исходным request_id.')
+            print('Результат не получен. Повторяем заявку с исходным request_id.')
+            sleep(0.25 * 2**attempt)
             continue
         if not response.is_success:
             detail = data.get('detail', data.get('code'))

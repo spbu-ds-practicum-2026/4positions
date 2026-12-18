@@ -99,14 +99,21 @@ def test_removed_routes(setup,key):
 
 
 def test_schedule(key):
-    from mock_timebook import app as mock_app
+    slot = {'slot_id': 70, 'res_id': 7, 'date': '2026-12-20', 'time': '10:00-11:00',
+            'free_seats': 1, 'capacity': 1}
 
-    with TestClient(create_app(key.public_key(), transport=httpx.ASGITransport(app=mock_app))) as gateway:
+    def upstream(req):
+        if req.url.path == '/resources/7/schedule':
+            assert req.headers['X-User-ID'] == '7'
+            return httpx.Response(200, json={'res_id': 7, 'slots': [slot]})
+        if req.url.path == '/booking':
+            return httpx.Response(201, json={'booking_id': 1, 'slot_id': 70, 'status': 'confirmed'})
+        return httpx.Response(404, json={'detail': 'resource_not_found'})
+
+    with TestClient(create_app(key.public_key(), transport=httpx.MockTransport(upstream))) as gateway:
         auth = headers(key)
         response = gateway.get('/api/resources/7/schedule', headers=auth)
-        assert response.status_code == 200
-        slot = response.json()['slots'][0]
-        assert slot['free_seats'] == slot['capacity'] == 1
+        assert response.status_code == 200 and response.json()['slots'] == [slot]
         body = {'resource_id': 7, 'slot_id': slot['slot_id'], 'request_id': 'selected-slot'}
         assert gateway.post('/api/bookings', headers=auth, json=body).status_code == 201
         assert gateway.get('/api/resources/999/schedule', headers=auth).status_code == 404
@@ -159,19 +166,27 @@ def test_network_failure(key):
         assert c.post('/auth/login',json={'login':'demo','password':'Password123'}).json()['detail']=='auth_service_unavailable'
 
 
-def test_catalog_preserves_slot_intervals(key):
-    from mock_timebook import app as mock_app
-    with TestClient(mock_app) as mock:
-        catalog = mock.get('/resources').json()
-    assert catalog['items'] == [
-        {'res_id': 7, 'date': '2026-12-01', 'time': '10:00-11:00'},
-        {'res_id': 8, 'date': '2026-12-01', 'time': '11:00-12:00'},
-    ]
+def test_catalog_preserves_resources(key):
+    catalog = {'items': [{'res_id': 7, 'title': 'Yoga'}, {'res_id': 8, 'title': 'Functional Training'}],
+               'partial': False}
     transport = httpx.MockTransport(lambda req: httpx.Response(200, json=catalog))
     with TestClient(create_app(key.public_key(), timebook_urls=['http://node'], transport=transport)) as c:
         result = c.get('/api/resources', headers=headers(key))
         assert result.status_code == 200
         assert result.json() == catalog
+
+
+def test_read_fallback_between_timebook_instances(key):
+    seen = []
+    def handler(req):
+        seen.append(req.url.host)
+        if req.url.host == 'node1':
+            raise httpx.ConnectError('node stopped', request=req)
+        return httpx.Response(200, json={'items': [], 'partial': False})
+    with TestClient(create_app(key.public_key(), timebook_urls=['http://node1', 'http://node2'],
+                               transport=httpx.MockTransport(handler))) as c:
+        assert c.get('/api/resources', headers=headers(key)).status_code == 200
+        assert seen == ['node1', 'node2']
 
 
 @pytest.mark.parametrize('path', ['/booking/42/cancel', '/api/bookings/42/cancel'])

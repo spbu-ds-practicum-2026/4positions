@@ -136,3 +136,21 @@ def test_schedule_and_booking_idempotency():
             json={"res_id": 7, "slot_id": 999, "usr_id": 3, "request_id": "req-2"},
         )
         assert missing_slot.status_code == 404
+def test_catalog_partial_on_slow_shard(monkeypatch):
+    import time
+    import main
+
+    class SlowRepo(FakeShardRepo):
+        def list_resources(self, prefer_replica=True):
+            time.sleep(0.15)
+            return self.items
+
+    monkeypatch.setattr(main, "SCATTER_TIMEOUT_SECONDS", 0.03)
+    ring = ConsistentHashRing(["shard_1", "shard_2"])
+    app = create_app(ring=ring, repositories={
+        "shard_1": FakeShardRepo("shard_1", items=[{"res_id": 7, "title": "Yoga"}]),
+        "shard_2": SlowRepo("shard_2", items=[{"res_id": 8, "title": "Other"}]),
+    })
+    with TestClient(app) as client:
+        response = client.get("/resources", headers={"X-User-ID": "5"})
+        assert response.json() == {"items": [{"res_id": 7, "title": "Yoga"}], "partial": True}

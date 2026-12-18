@@ -1,4 +1,5 @@
-CREATE SEQUENCE IF NOT EXISTS bookings_id_seq START WITH 1;
+-- Run through psql with shard_id and booking_id_start variables.
+CREATE SEQUENCE IF NOT EXISTS bookings_id_seq START WITH :booking_id_start;
 
 CREATE TABLE IF NOT EXISTS resources (
     res_id BIGINT PRIMARY KEY,
@@ -53,18 +54,24 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
 );
 
 INSERT INTO resources (res_id, title, migrating)
-VALUES
-    (7, 'Yoga', FALSE),
-    (8, 'Functional Training', FALSE),
-    (9, 'Pilates', FALSE)
+SELECT res_id, title, FALSE
+FROM (VALUES
+    (7, 'Yoga', 'shard_1'),
+    (8, 'Functional Training', 'shard_2'),
+    (9, 'Pilates', 'shard_3')
+) AS seed(res_id, title, shard_id)
+WHERE shard_id = :'shard_id'
 ON CONFLICT (res_id) DO NOTHING;
 
 INSERT INTO slots (slot_id, res_id, slot_date, slot_time, capacity)
-VALUES
+SELECT seed.slot_id, seed.res_id, seed.slot_date, seed.slot_time, seed.capacity
+FROM (VALUES
     (70, 7, DATE '2026-12-20', '10:00-11:00', 1),
     (71, 7, DATE '2026-12-20', '12:00-13:00', 2),
     (80, 8, DATE '2026-12-20', '14:00-15:00', 3),
     (90, 9, DATE '2026-12-20', '16:00-17:00', 2)
+) AS seed(slot_id, res_id, slot_date, slot_time, capacity)
+JOIN resources r ON r.res_id = seed.res_id
 ON CONFLICT (slot_id) DO NOTHING;
 
 INSERT INTO slot_seats (slot_id, seat_no, state)
