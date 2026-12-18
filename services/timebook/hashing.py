@@ -3,6 +3,7 @@ import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -11,6 +12,18 @@ class ShardEndpoints:
     master_dsn: str
     replica_dsn: str | None = None
     write_enabled: bool = True
+    booking_id_start: int = 1
+
+
+def redact_dsn(dsn: str) -> str:
+    try:
+        parts = urlsplit(dsn)
+        host = parts.hostname or "unknown"
+        port = f":{parts.port}" if parts.port else ""
+        db = parts.path.lstrip("/")
+        return f"{parts.scheme}://{host}{port}/{db}"
+    except ValueError:
+        return "invalid-dsn"
 
 
 class ConsistentHashRing:
@@ -61,7 +74,7 @@ def load_cluster_config(config_path: Path) -> tuple[ConsistentHashRing, dict[str
         raise ValueError("shards must not be empty")
 
     endpoints: dict[str, ShardEndpoints] = {}
-    for shard_id, cfg in shards_raw.items():
+    for idx, (shard_id, cfg) in enumerate(sorted(shards_raw.items())):
         if not isinstance(cfg, dict) or "master_dsn" not in cfg:
             raise ValueError(f"Invalid config for shard {shard_id}")
         endpoints[shard_id] = ShardEndpoints(
@@ -69,6 +82,7 @@ def load_cluster_config(config_path: Path) -> tuple[ConsistentHashRing, dict[str
             master_dsn=cfg["master_dsn"],
             replica_dsn=cfg.get("replica_dsn"),
             write_enabled=bool(cfg.get("write_enabled", True)),
+            booking_id_start=int(cfg.get("booking_id_start", idx * 1_000_000 + 1)),
         )
 
     ring = ConsistentHashRing(list(endpoints.keys()), vnodes_per_shard=vnodes)

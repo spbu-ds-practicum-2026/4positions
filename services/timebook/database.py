@@ -1,11 +1,18 @@
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
-import json
+from datetime import datetime, timedelta
+import logging
 import psycopg
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+if __package__:
+    from .hashing import redact_dsn
+else:
+    from hashing import redact_dsn
 
 
 RESERVATION_TTL_SECONDS = 30
+logger = logging.getLogger("timebook")
 
 
 class ShardUnavailable(Exception):
@@ -13,6 +20,10 @@ class ShardUnavailable(Exception):
 
 
 class ResourceNotFound(Exception):
+    pass
+
+
+class SlotNotFound(Exception):
     pass
 
 
@@ -42,21 +53,28 @@ class ShardRepository:
         master_dsn: str,
         replica_dsn: str | None = None,
         write_enabled: bool = True,
+        booking_id_start: int = 1,
+        instance_id: str = "timebook-1",
     ):
         self.shard_id = shard_id
         self.master_dsn = master_dsn
         self.replica_dsn = replica_dsn
         self.write_enabled = write_enabled
+        self.booking_id_start = booking_id_start
+        self.instance_id = instance_id
 
     def update_endpoints(
         self,
         master_dsn: str,
         replica_dsn: str | None = None,
         write_enabled: bool = True,
+        booking_id_start: int | None = None,
     ) -> None:
         self.master_dsn = master_dsn
         self.replica_dsn = replica_dsn
         self.write_enabled = write_enabled
+        if booking_id_start is not None:
+            self.booking_id_start = booking_id_start
 
     def _connect(self, dsn: str):
         try:
@@ -66,21 +84,34 @@ class ShardRepository:
                 options="-c statement_timeout=5000 -c lock_timeout=4000",
             )
         except psycopg.Error as exc:
+            logger.warning(
+                "db_connect_failed instance=%s shard=%s dsn=%s",
+                self.instance_id,
+                self.shard_id,
+                redact_dsn(dsn),
+            )
             raise ShardUnavailable(f"Shard {self.shard_id} connection failed") from exc
 
     def initialize(self) -> None:
-        ddl = """
+        ddl = f"""
+        CREATE SEQUENCE IF NOT EXISTS bookings_id_seq START WITH {int(self.booking_id_start)};
+
         CREATE TABLE IF NOT EXISTS resources (
             res_id BIGINT PRIMARY KEY,
             title TEXT NOT NULL,
-            slot_date DATE NOT NULL,
-            slot_time TEXT NOT NULL,
-            capacity INTEGER NOT NULL CHECK (capacity > 0),
             migrating BOOLEAN NOT NULL DEFAULT FALSE
         );
 
-        CREATE TABLE IF NOT EXISTS slot_seats (
+        CREATE TABLE IF NOT EXISTS slots (
+            slot_id BIGINT PRIMARY KEY,
             res_id BIGINT NOT NULL REFERENCES resources(res_id) ON DELETE CASCADE,
+            slot_date DATE NOT NULL,
+            slot_time TEXT NOT NULL,
+            capacity INTEGER NOT NULL CHECK (capacity > 0)
+        );
+
+        CREATE TABLE IF NOT EXISTS slot_seats (
+            slot_id BIGINT NOT NULL REFERENCES slots(slot_id) ON DELETE CASCADE,
             seat_no INTEGER NOT NULL CHECK (seat_no > 0),
             state TEXT NOT NULL DEFAULT 'free' CHECK (state IN ('free', 'reserved', 'booked')),
             reserved_by_user BIGINT NULL,
@@ -88,25 +119,26 @@ class ShardRepository:
             reserved_until TIMESTAMPTZ NULL,
             booked_by_user BIGINT NULL,
             booking_id BIGINT NULL,
-            PRIMARY KEY (res_id, seat_no)
+            PRIMARY KEY (slot_id, seat_no)
         );
 
         CREATE TABLE IF NOT EXISTS bookings (
-            booking_id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            res_id BIGINT NOT NULL REFERENCES resources(res_id) ON DELETE CASCADE,
+            booking_id BIGINT PRIMARY KEY DEFAULT nextval('bookings_id_seq'),
+            slot_id BIGINT NOT NULL REFERENCES slots(slot_id) ON DELETE CASCADE,
             seat_no INTEGER NOT NULL,
             user_id BIGINT NOT NULL,
             status TEXT NOT NULL DEFAULT 'confirmed' CHECK (status IN ('confirmed', 'cancelled')),
             created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            CONSTRAINT uq_booking_res_seat UNIQUE (res_id, seat_no),
-            CONSTRAINT uq_booking_res_user UNIQUE (res_id, user_id)
+            CONSTRAINT uq_booking_slot_seat UNIQUE (slot_id, seat_no),
+            CONSTRAINT uq_booking_slot_user UNIQUE (slot_id, user_id)
         );
 
         CREATE TABLE IF NOT EXISTS idempotency_keys (
             request_id TEXT PRIMARY KEY,
             operation TEXT NOT NULL,
             resource_id BIGINT NOT NULL,
+            slot_id BIGINT NULL,
             user_id BIGINT NOT NULL,
             request_hash TEXT NOT NULL,
             state TEXT NOT NULL CHECK (state IN ('processing', 'completed')),
@@ -122,14 +154,17 @@ class ShardRepository:
         except psycopg.Error as exc:
             raise ShardUnavailable(f"Shard {self.shard_id} init failed") from exc
 
-    def _release_expired_seat_in_tx(self, cur, res_id: int, seat_no: int, now: datetime) -> None:
+    def _clock_now(self, cur) -> datetime:
+        return cur.execute("SELECT clock_timestamp() AS ts").fetchone()["ts"]
+
+    def _release_expired_seat_in_tx(self, cur, slot_id: int, seat_no: int, now: datetime) -> None:
         row = cur.execute(
             """
             SELECT state, reserved_request_id, reserved_until
             FROM slot_seats
-            WHERE res_id = %s AND seat_no = %s
+            WHERE slot_id = %s AND seat_no = %s
             """,
-            (res_id, seat_no),
+            (slot_id, seat_no),
         ).fetchone()
         if (
             row
@@ -145,9 +180,9 @@ class ShardRepository:
                     reserved_by_user = NULL,
                     reserved_request_id = NULL,
                     reserved_until = NULL
-                WHERE res_id = %s AND seat_no = %s
+                WHERE slot_id = %s AND seat_no = %s
                 """,
-                (res_id, seat_no),
+                (slot_id, seat_no),
             )
             if expired_req_id:
                 cur.execute(
@@ -155,15 +190,15 @@ class ShardRepository:
                     UPDATE idempotency_keys
                     SET state = 'completed',
                         status_code = 409,
-                        response_body = %s::jsonb,
+                        response_body = %s,
                         retry_after = NULL,
                         updated_at = %s
                     WHERE request_id = %s AND state = 'processing'
                     """,
-                    (json.dumps({"detail": "reservation_expired"}), now, expired_req_id),
+                    (Jsonb({"detail": "reservation_expired"}), now, expired_req_id),
                 )
 
-    def _finalize_existing_idem(self, cur, idem_row: dict, now: datetime) -> OperationOutcome:
+    def _finalize_existing_idem(self, cur, idem_row: dict) -> OperationOutcome:
         if idem_row["state"] == "completed":
             return OperationOutcome(
                 status_code=int(idem_row["status_code"]),
@@ -171,75 +206,116 @@ class ShardRepository:
                 retry_after=idem_row["retry_after"],
             )
 
-        res_id = int(idem_row["resource_id"])
+        slot_id = idem_row["slot_id"]
         req_id = idem_row["request_id"]
+        if slot_id is None:
+            return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
+
         seat = cur.execute(
             """
             SELECT seat_no, state, reserved_until
             FROM slot_seats
-            WHERE res_id = %s AND reserved_request_id = %s
+            WHERE slot_id = %s AND reserved_request_id = %s
             """,
-            (res_id, req_id),
+            (int(slot_id), req_id),
         ).fetchone()
         if seat and seat["state"] == "reserved":
-            if seat["reserved_until"] is not None and seat["reserved_until"] <= now:
-                lock_key = f"seat:{res_id}:{seat['seat_no']}"
-                cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
-                self._release_expired_seat_in_tx(cur, res_id, int(seat["seat_no"]), now)
-                payload = {"detail": "reservation_expired"}
-                cur.execute(
-                    """
-                    UPDATE idempotency_keys
-                    SET state = 'completed',
-                        status_code = 409,
-                        response_body = %s::jsonb,
-                        retry_after = NULL,
-                        updated_at = %s
-                    WHERE request_id = %s
-                    """,
-                    (json.dumps(payload), now, req_id),
+            lock_key = f"seat:{int(slot_id)}:{int(seat['seat_no'])}"
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            now = self._clock_now(cur)
+            fresh_idem = cur.execute(
+                "SELECT * FROM idempotency_keys WHERE request_id = %s",
+                (req_id,),
+            ).fetchone()
+            if fresh_idem and fresh_idem["state"] == "completed":
+                return OperationOutcome(
+                    status_code=int(fresh_idem["status_code"]),
+                    payload=fresh_idem["response_body"] or {},
+                    retry_after=fresh_idem["retry_after"],
                 )
-                return OperationOutcome(status_code=409, payload=payload)
+            fresh_seat = cur.execute(
+                "SELECT state, reserved_request_id, reserved_until FROM slot_seats WHERE slot_id = %s AND seat_no = %s",
+                (int(slot_id), int(seat["seat_no"])),
+            ).fetchone()
+            if (
+                fresh_seat
+                and fresh_seat["state"] == "reserved"
+                and fresh_seat["reserved_request_id"] == req_id
+                and fresh_seat["reserved_until"] is not None
+                and fresh_seat["reserved_until"] <= now
+            ):
+                self._release_expired_seat_in_tx(cur, int(slot_id), int(seat["seat_no"]), now)
+                return OperationOutcome(status_code=409, payload={"detail": "reservation_expired"})
             return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
 
         return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
 
-    def list_resources(self, prefer_replica: bool = True) -> list[dict]:
-        sql = """
-        SELECT
-            r.res_id,
-            to_char(r.slot_date, 'YYYY-MM-DD') AS date,
-            r.slot_time AS time,
-            r.title,
-            r.capacity,
-            COUNT(*) FILTER (
-                WHERE s.state = 'free'
-                   OR (s.state = 'reserved' AND s.reserved_until <= CURRENT_TIMESTAMP)
-            ) AS free_places
-        FROM resources r
-        LEFT JOIN slot_seats s ON s.res_id = r.res_id
-        GROUP BY r.res_id, r.title, r.slot_date, r.slot_time, r.capacity
-        ORDER BY r.res_id
-        """
+    def _read_with_fallback(self, sql: str, params: tuple = (), prefer_replica: bool = True) -> list[dict]:
         dsn = self.replica_dsn if (prefer_replica and self.replica_dsn) else self.master_dsn
         try:
             with self._connect(dsn) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
-                    rows = cur.execute(sql).fetchall()
+                    rows = cur.execute(sql, params).fetchall()
+            logger.info(
+                "op=read instance=%s shard=%s dsn=%s",
+                self.instance_id,
+                self.shard_id,
+                redact_dsn(dsn),
+            )
             return [dict(r) for r in rows]
-        except ShardUnavailable:
+        except (ShardUnavailable, psycopg.Error):
             if prefer_replica and self.replica_dsn and self.replica_dsn != self.master_dsn:
-                with self._connect(self.master_dsn) as conn:
-                    with conn.cursor(row_factory=dict_row) as cur:
-                        rows = cur.execute(sql).fetchall()
-                return [dict(r) for r in rows]
-            raise
-        except psycopg.Error as exc:
-            raise ShardUnavailable(f"Shard {self.shard_id} query failed") from exc
+                try:
+                    with self._connect(self.master_dsn) as conn:
+                        with conn.cursor(row_factory=dict_row) as cur:
+                            rows = cur.execute(sql, params).fetchall()
+                    logger.info(
+                        "op=read_fallback_master instance=%s shard=%s dsn=%s",
+                        self.instance_id,
+                        self.shard_id,
+                        redact_dsn(self.master_dsn),
+                    )
+                    return [dict(r) for r in rows]
+                except psycopg.Error as exc:
+                    raise ShardUnavailable(f"Shard {self.shard_id} fallback read failed") from exc
+            raise ShardUnavailable(f"Shard {self.shard_id} read failed")
+
+    def list_resources(self, prefer_replica: bool = True) -> list[dict]:
+        sql = """
+        SELECT res_id, title
+        FROM resources
+        ORDER BY res_id
+        """
+        return self._read_with_fallback(sql, prefer_replica=prefer_replica)
+
+    def get_schedule(self, res_id: int, prefer_replica: bool = True) -> list[dict]:
+        check_sql = "SELECT res_id FROM resources WHERE res_id = %s"
+        if not self._read_with_fallback(check_sql, (res_id,), prefer_replica=prefer_replica):
+            raise ResourceNotFound()
+
+        sql = """
+        SELECT
+            sl.slot_id,
+            sl.res_id,
+            to_char(sl.slot_date, 'YYYY-MM-DD') AS date,
+            sl.slot_time AS time,
+            sl.capacity,
+            COUNT(*) FILTER (
+                WHERE s.state = 'free'
+                   OR (s.state = 'reserved' AND s.reserved_until <= clock_timestamp())
+            ) AS free_seats
+        FROM slots sl
+        LEFT JOIN slot_seats s ON s.slot_id = sl.slot_id
+        WHERE sl.res_id = %s
+        GROUP BY sl.slot_id, sl.res_id, sl.slot_date, sl.slot_time, sl.capacity
+        ORDER BY sl.slot_date, sl.slot_time, sl.slot_id
+        """
+        return self._read_with_fallback(sql, (res_id,), prefer_replica=prefer_replica)
 
     def create_booking(
         self,
         res_id: int,
+        slot_id: int,
         user_id: int,
         request_id: str,
         request_hash: str,
@@ -247,8 +323,8 @@ class ShardRepository:
         if not self.write_enabled:
             raise ShardUnavailable(f"Shard {self.shard_id} writes disabled")
 
-        now = datetime.now(timezone.utc)
         req_lock = f"idem:{request_id}"
+        res_lock = f"res:{res_id}"
         try:
             with self._connect(self.master_dsn) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
@@ -257,11 +333,7 @@ class ShardRepository:
                         (req_lock,),
                     ).fetchone()
                     if not locked or not locked["locked"]:
-                        return OperationOutcome(
-                            status_code=202,
-                            payload={"status": "processing"},
-                            retry_after=2,
-                        )
+                        return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
 
                     idem = cur.execute(
                         "SELECT * FROM idempotency_keys WHERE request_id = %s",
@@ -270,8 +342,9 @@ class ShardRepository:
                     if idem:
                         if idem["request_hash"] != request_hash:
                             raise IdempotencyConflict("request_id reused for different payload")
-                        return self._finalize_existing_idem(cur, idem, now)
+                        return self._finalize_existing_idem(cur, idem)
 
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (res_lock,))
                     res = cur.execute(
                         "SELECT res_id, migrating FROM resources WHERE res_id = %s",
                         (res_id,),
@@ -283,20 +356,27 @@ class ShardRepository:
                         cur.execute(
                             """
                             INSERT INTO idempotency_keys
-                                (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, updated_at)
-                            VALUES (%s, 'book', %s, %s, %s, 'completed', 503, %s::jsonb, %s)
+                                (request_id, operation, resource_id, slot_id, user_id, request_hash, state, status_code, response_body, updated_at)
+                            VALUES (%s, 'book', %s, %s, %s, %s, 'completed', 503, %s, clock_timestamp())
                             """,
-                            (request_id, res_id, user_id, request_hash, json.dumps(payload), now),
+                            (request_id, res_id, slot_id, user_id, request_hash, Jsonb(payload)),
                         )
                         return OperationOutcome(status_code=503, payload=payload)
+
+                    slot = cur.execute(
+                        "SELECT slot_id FROM slots WHERE slot_id = %s AND res_id = %s",
+                        (slot_id, res_id),
+                    ).fetchone()
+                    if not slot:
+                        raise SlotNotFound()
 
                     existing_booking = cur.execute(
                         """
                         SELECT booking_id
                         FROM bookings
-                        WHERE res_id = %s AND user_id = %s AND status = 'confirmed'
+                        WHERE slot_id = %s AND user_id = %s AND status = 'confirmed'
                         """,
-                        (res_id, user_id),
+                        (slot_id, user_id),
                     ).fetchone()
                     if existing_booking:
                         payload = {
@@ -306,37 +386,33 @@ class ShardRepository:
                         cur.execute(
                             """
                             INSERT INTO idempotency_keys
-                                (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, updated_at)
-                            VALUES (%s, 'book', %s, %s, %s, 'completed', 409, %s::jsonb, %s)
+                                (request_id, operation, resource_id, slot_id, user_id, request_hash, state, status_code, response_body, updated_at)
+                            VALUES (%s, 'book', %s, %s, %s, %s, 'completed', 409, %s, clock_timestamp())
                             """,
-                            (request_id, res_id, user_id, request_hash, json.dumps(payload), now),
+                            (request_id, res_id, slot_id, user_id, request_hash, Jsonb(payload)),
                         )
                         return OperationOutcome(status_code=409, payload=payload)
 
                     seats = cur.execute(
-                        """
-                        SELECT seat_no, state, reserved_until
-                        FROM slot_seats
-                        WHERE res_id = %s
-                        ORDER BY seat_no
-                        """,
-                        (res_id,),
+                        "SELECT seat_no FROM slot_seats WHERE slot_id = %s ORDER BY seat_no",
+                        (slot_id,),
                     ).fetchall()
 
                     chosen_seat: int | None = None
                     for seat in seats:
                         seat_no = int(seat["seat_no"])
-                        seat_lock = f"seat:{res_id}:{seat_no}"
+                        seat_lock = f"seat:{slot_id}:{seat_no}"
                         acquired = cur.execute(
                             "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked",
                             (seat_lock,),
                         ).fetchone()
                         if not acquired or not acquired["locked"]:
                             continue
-                        self._release_expired_seat_in_tx(cur, res_id, seat_no, now)
+                        now = self._clock_now(cur)
+                        self._release_expired_seat_in_tx(cur, slot_id, seat_no, now)
                         fresh = cur.execute(
-                            "SELECT state FROM slot_seats WHERE res_id = %s AND seat_no = %s",
-                            (res_id, seat_no),
+                            "SELECT state FROM slot_seats WHERE slot_id = %s AND seat_no = %s",
+                            (slot_id, seat_no),
                         ).fetchone()
                         if fresh and fresh["state"] == "free":
                             reserved_until = now + timedelta(seconds=RESERVATION_TTL_SECONDS)
@@ -347,9 +423,9 @@ class ShardRepository:
                                     reserved_by_user = %s,
                                     reserved_request_id = %s,
                                     reserved_until = %s
-                                WHERE res_id = %s AND seat_no = %s
+                                WHERE slot_id = %s AND seat_no = %s
                                 """,
-                                (user_id, request_id, reserved_until, res_id, seat_no),
+                                (user_id, request_id, reserved_until, slot_id, seat_no),
                             )
                             chosen_seat = seat_no
                             break
@@ -359,33 +435,34 @@ class ShardRepository:
                         cur.execute(
                             """
                             INSERT INTO idempotency_keys
-                                (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, updated_at)
-                            VALUES (%s, 'book', %s, %s, %s, 'completed', 409, %s::jsonb, %s)
+                                (request_id, operation, resource_id, slot_id, user_id, request_hash, state, status_code, response_body, updated_at)
+                            VALUES (%s, 'book', %s, %s, %s, %s, 'completed', 409, %s, clock_timestamp())
                             """,
-                            (request_id, res_id, user_id, request_hash, json.dumps(payload), now),
+                            (request_id, res_id, slot_id, user_id, request_hash, Jsonb(payload)),
                         )
                         return OperationOutcome(status_code=409, payload=payload)
 
                     cur.execute(
                         """
                         INSERT INTO idempotency_keys
-                            (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, retry_after, updated_at)
-                        VALUES (%s, 'book', %s, %s, %s, 'processing', 202, %s::jsonb, 2, %s)
+                            (request_id, operation, resource_id, slot_id, user_id, request_hash, state, status_code, response_body, retry_after, updated_at)
+                        VALUES (%s, 'book', %s, %s, %s, %s, 'processing', 202, %s, 2, clock_timestamp())
                         """,
-                        (request_id, res_id, user_id, request_hash, json.dumps({"status": "processing"}), now),
+                        (request_id, res_id, slot_id, user_id, request_hash, Jsonb({"status": "processing"})),
                     )
 
             with self._connect(self.master_dsn) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
-                    seat_lock = f"seat:{res_id}:{chosen_seat}"
+                    seat_lock = f"seat:{slot_id}:{chosen_seat}"
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (seat_lock,))
+                    now = self._clock_now(cur)
                     seat_row = cur.execute(
                         """
                         SELECT state, reserved_by_user, reserved_request_id, reserved_until
                         FROM slot_seats
-                        WHERE res_id = %s AND seat_no = %s
+                        WHERE slot_id = %s AND seat_no = %s
                         """,
-                        (res_id, chosen_seat),
+                        (slot_id, chosen_seat),
                     ).fetchone()
                     if (
                         not seat_row
@@ -394,30 +471,30 @@ class ShardRepository:
                         or int(seat_row["reserved_by_user"]) != user_id
                         or (seat_row["reserved_until"] is not None and seat_row["reserved_until"] <= now)
                     ):
-                        self._release_expired_seat_in_tx(cur, res_id, chosen_seat, now)
+                        self._release_expired_seat_in_tx(cur, slot_id, chosen_seat, now)
                         payload = {"detail": "reservation_expired"}
                         cur.execute(
                             """
                             UPDATE idempotency_keys
                             SET state = 'completed',
                                 status_code = 409,
-                                response_body = %s::jsonb,
+                                response_body = %s,
                                 retry_after = NULL,
                                 updated_at = %s
-                            WHERE request_id = %s
+                            WHERE request_id = %s AND state = 'processing'
                             """,
-                            (json.dumps(payload), now, request_id),
+                            (Jsonb(payload), now, request_id),
                         )
                         return OperationOutcome(status_code=409, payload=payload)
 
                     booking_row = cur.execute(
                         """
-                        INSERT INTO bookings (res_id, seat_no, user_id, status)
+                        INSERT INTO bookings (slot_id, seat_no, user_id, status)
                         VALUES (%s, %s, %s, 'confirmed')
                         ON CONFLICT DO NOTHING
                         RETURNING booking_id
                         """,
-                        (res_id, chosen_seat, user_id),
+                        (slot_id, chosen_seat, user_id),
                     ).fetchone()
                     if not booking_row:
                         cur.execute(
@@ -427,22 +504,30 @@ class ShardRepository:
                                 reserved_by_user = NULL,
                                 reserved_request_id = NULL,
                                 reserved_until = NULL
-                            WHERE res_id = %s AND seat_no = %s
+                            WHERE slot_id = %s AND seat_no = %s
                             """,
-                            (res_id, chosen_seat),
+                            (slot_id, chosen_seat),
                         )
-                        payload = {"detail": "no_free_places"}
+                        existing = cur.execute(
+                            "SELECT booking_id FROM bookings WHERE slot_id = %s AND user_id = %s AND status = 'confirmed'",
+                            (slot_id, user_id),
+                        ).fetchone()
+                        payload = (
+                            {"detail": "already_booked", "booking_id": int(existing["booking_id"])}
+                            if existing
+                            else {"detail": "no_free_places"}
+                        )
                         cur.execute(
                             """
                             UPDATE idempotency_keys
                             SET state = 'completed',
                                 status_code = 409,
-                                response_body = %s::jsonb,
+                                response_body = %s,
                                 retry_after = NULL,
                                 updated_at = %s
                             WHERE request_id = %s
                             """,
-                            (json.dumps(payload), now, request_id),
+                            (Jsonb(payload), now, request_id),
                         )
                         return OperationOutcome(status_code=409, payload=payload)
 
@@ -456,134 +541,33 @@ class ShardRepository:
                             reserved_by_user = NULL,
                             reserved_request_id = NULL,
                             reserved_until = NULL
-                        WHERE res_id = %s AND seat_no = %s
+                        WHERE slot_id = %s AND seat_no = %s
                         """,
-                        (user_id, booking_id, res_id, chosen_seat),
+                        (user_id, booking_id, slot_id, chosen_seat),
                     )
-                    payload = {"booking_id": booking_id, "status": "confirmed"}
+                    payload = {"booking_id": booking_id, "slot_id": slot_id, "status": "confirmed"}
                     cur.execute(
                         """
                         UPDATE idempotency_keys
                         SET state = 'completed',
                             status_code = 201,
-                            response_body = %s::jsonb,
+                            response_body = %s,
                             retry_after = NULL,
                             updated_at = %s
                         WHERE request_id = %s
                         """,
-                        (json.dumps(payload), now, request_id),
+                        (Jsonb(payload), now, request_id),
+                    )
+                    logger.info(
+                        "op=book instance=%s shard=%s dsn=%s request_id=%s booking_id=%s",
+                        self.instance_id,
+                        self.shard_id,
+                        redact_dsn(self.master_dsn),
+                        request_id,
+                        booking_id,
                     )
                     return OperationOutcome(status_code=201, payload=payload)
-        except (ResourceNotFound, IdempotencyConflict):
+        except (ResourceNotFound, SlotNotFound, IdempotencyConflict):
             raise
         except psycopg.Error as exc:
             raise ShardUnavailable(f"Shard {self.shard_id} booking failed") from exc
-
-    def cancel_booking(
-        self,
-        booking_id: int,
-        res_id: int,
-        user_id: int,
-        request_id: str,
-        request_hash: str,
-    ) -> OperationOutcome:
-        if not self.write_enabled:
-            raise ShardUnavailable(f"Shard {self.shard_id} writes disabled")
-
-        now = datetime.now(timezone.utc)
-        req_lock = f"idem:{request_id}"
-        try:
-            with self._connect(self.master_dsn) as conn:
-                with conn.cursor(row_factory=dict_row) as cur:
-                    locked = cur.execute(
-                        "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked",
-                        (req_lock,),
-                    ).fetchone()
-                    if not locked or not locked["locked"]:
-                        return OperationOutcome(
-                            status_code=202,
-                            payload={"status": "processing"},
-                            retry_after=2,
-                        )
-
-                    idem = cur.execute(
-                        "SELECT * FROM idempotency_keys WHERE request_id = %s",
-                        (request_id,),
-                    ).fetchone()
-                    if idem:
-                        if idem["request_hash"] != request_hash:
-                            raise IdempotencyConflict("request_id reused for different payload")
-                        return self._finalize_existing_idem(cur, idem, now)
-
-                    res = cur.execute(
-                        "SELECT res_id, migrating FROM resources WHERE res_id = %s",
-                        (res_id,),
-                    ).fetchone()
-                    if not res:
-                        raise ResourceNotFound()
-                    if res["migrating"]:
-                        payload = {"detail": "timebook_unavailable", "reason": "resource_migrating"}
-                        cur.execute(
-                            """
-                            INSERT INTO idempotency_keys
-                                (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, updated_at)
-                            VALUES (%s, 'cancel', %s, %s, %s, 'completed', 503, %s::jsonb, %s)
-                            """,
-                            (request_id, res_id, user_id, request_hash, json.dumps(payload), now),
-                        )
-                        return OperationOutcome(status_code=503, payload=payload)
-
-                    booking = cur.execute(
-                        """
-                        SELECT booking_id, res_id, seat_no, user_id, status
-                        FROM bookings
-                        WHERE booking_id = %s AND res_id = %s
-                        """,
-                        (booking_id, res_id),
-                    ).fetchone()
-                    if not booking:
-                        raise BookingNotFound()
-                    if int(booking["user_id"]) != user_id:
-                        raise BookingNotOwned()
-
-                    seat_lock = f"seat:{res_id}:{booking['seat_no']}"
-                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (seat_lock,))
-                    cur.execute(
-                        """
-                        UPDATE bookings
-                        SET status = 'cancelled', updated_at = %s
-                        WHERE booking_id = %s
-                        """,
-                        (now, booking_id),
-                    )
-                    cur.execute(
-                        """
-                        UPDATE slot_seats
-                        SET state = 'free',
-                            booked_by_user = NULL,
-                            booking_id = NULL,
-                            reserved_by_user = NULL,
-                            reserved_request_id = NULL,
-                            reserved_until = NULL
-                        WHERE res_id = %s AND seat_no = %s
-                        """,
-                        (res_id, booking["seat_no"]),
-                    )
-                    payload = {
-                        "booking_id": int(booking_id),
-                        "resource_id": int(res_id),
-                        "status": "cancelled",
-                    }
-                    cur.execute(
-                        """
-                        INSERT INTO idempotency_keys
-                            (request_id, operation, resource_id, user_id, request_hash, state, status_code, response_body, updated_at)
-                        VALUES (%s, 'cancel', %s, %s, %s, 'completed', 200, %s::jsonb, %s)
-                        """,
-                        (request_id, res_id, user_id, request_hash, json.dumps(payload), now),
-                    )
-                    return OperationOutcome(status_code=200, payload=payload)
-        except (ResourceNotFound, BookingNotFound, BookingNotOwned, IdempotencyConflict):
-            raise
-        except psycopg.Error as exc:
-            raise ShardUnavailable(f"Shard {self.shard_id} cancel failed") from exc
