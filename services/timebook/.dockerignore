@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!main.py
+!database.py
+!hashing.py
+!migrate.py

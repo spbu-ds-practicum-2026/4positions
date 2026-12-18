@@ -91,7 +91,15 @@ def menu(client):
                     if resource_id <= 0: raise ValueError
                 except ValueError:
                     print('Введите положительное целое число.'); continue
-                body = {'resource_id': resource_id, 'request_id': str(uuid4())}
+                schedule = send(client, 'GET', f'/api/resources/{resource_id}/schedule', token=token)
+                if schedule is None or not schedule.is_success:
+                    continue
+                try:
+                    slot_id = int(input('slot_id из расписания: '))
+                    if slot_id <= 0: raise ValueError
+                except ValueError:
+                    print('Введите положительное целое число.'); continue
+                body = {'resource_id': resource_id, 'slot_id': slot_id, 'request_id': str(uuid4())}
                 path = '/api/bookings'
                 last = (path, body.copy())
             r = send(client, 'POST', path, body, token)

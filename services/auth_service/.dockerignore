@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!requirements.txt
+!main.py
+!auth.py
+!database.py
+!generate_keys.py

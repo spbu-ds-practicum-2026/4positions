@@ -47,8 +47,10 @@ def create_app(public_key=None, auth_url=None, timebook_urls=None, transport=Non
             app.state.auth = await stack.enter_async_context(httpx.AsyncClient(
                 base_url=auth_url, timeout=10, transport=auth_transport, trust_env=False, follow_redirects=False))
             clients = [await stack.enter_async_context(httpx.AsyncClient(
-                base_url=url, timeout=10, transport=transport, trust_env=False, follow_redirects=False)) for url in urls]
+                base_url=url, timeout=httpx.Timeout(10, connect=2), transport=transport, trust_env=False, follow_redirects=False)) for url in urls]
             app.state.nodes = cycle(clients)
+            app.state.node_count = len(clients)
+            app.state.clients = clients
             yield
 
     app = FastAPI(title='TimeBook API Gateway', lifespan=lifespan)
@@ -87,21 +89,33 @@ def create_app(public_key=None, auth_url=None, timebook_urls=None, transport=Non
     UserID = Annotated[int, Depends(current_user)]
 
     async def forward(request, path, *, method='GET', body=None, params=None, user_id=None, auth=False):
-        client = request.app.state.auth if auth else next(request.app.state.nodes)
         headers = {'Accept':'application/json'}
         if user_id is not None:
             headers['X-User-ID'] = str(user_id)
-        # Не копируем входящие Authorization, X-User-ID и другие заголовки клиента.
-        try:
-            upstream = await client.request(method, path, json=body, params=params, headers=headers)
-        except httpx.RequestError:
-            if auth:
-                data = {'detail':'auth_service_unavailable'}
-            else:
-                data = {'code':'timebook_unavailable'}
-                if method != 'GET':
-                    data.update(result='unknown', retry_with_same_request_id=True)
-            return JSONResponse(status_code=503, content=data, headers={'Cache-Control':'no-store'})
+        # Read requests may use another instance if the initial connection failed.
+        # Booking retries remain the client's responsibility with the same request_id.
+        attempts = 1 if auth or method != 'GET' else request.app.state.node_count
+        # Choose the initial instance round-robin, then try distinct alternatives.
+        clients = [request.app.state.auth] if auth else [next(request.app.state.nodes)]
+        if attempts > 1:
+            # Snapshot the additional clients without advancing the shared round-robin cursor.
+            nodes = request.app.state.clients
+            first = nodes.index(clients[0])
+            clients.extend(nodes[(first+i) % len(nodes)] for i in range(1, attempts))
+        for index, client in enumerate(clients):
+            try:
+                upstream = await client.request(method, path, json=body, params=params, headers=headers)
+                break
+            except httpx.RequestError as exc:
+                if isinstance(exc, (httpx.NetworkError, httpx.RemoteProtocolError, httpx.ConnectTimeout)) and index + 1 < attempts:
+                    continue
+                if auth:
+                    data = {'detail':'auth_service_unavailable'}
+                else:
+                    data = {'code':'timebook_unavailable'}
+                    if method != 'GET':
+                        data.update(result='unknown', retry_with_same_request_id=True)
+                return JSONResponse(status_code=503, content=data, headers={'Cache-Control':'no-store'})
         response_headers = {name: upstream.headers[name] for name in ('content-type','retry-after','www-authenticate') if name in upstream.headers}
         response_headers['Cache-Control'] = 'no-store'
         return Response(content=upstream.content, status_code=upstream.status_code, headers=response_headers)
