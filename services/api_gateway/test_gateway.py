@@ -25,7 +25,6 @@ def setup(key):
             if data['login']=='taken': return httpx.Response(409,json={'detail':'login_taken'})
             return httpx.Response(201 if req.url.path.endswith('register') else 200,json={'user_id':7,'access_token':token(key),'token_type':'bearer','expires_in':1800})
         if req.url.path=='/booking': return httpx.Response(201,json={'booking_id':42})
-        if req.url.path=='/booking/42/cancel': return httpx.Response(200,json={'status':'cancelled'})
         return httpx.Response(200,json={'partial':True,'items':[]})
     t=httpx.MockTransport(handler)
     with TestClient(create_app(key.public_key(),auth_url='http://auth',timebook_urls=['http://node1','http://node2'],transport=t,auth_transport=t)) as client:
@@ -58,7 +57,7 @@ def test_catalog_round_robin(setup, key):
     assert all(r.url.path == '/resources' for r in seen)
 
 
-@pytest.mark.parametrize('method,path', [('GET','/api/resources'), ('GET','/api/resources/7/schedule'), ('POST','/api/bookings'), ('POST','/api/bookings/42/cancel')])
+@pytest.mark.parametrize('method,path', [('GET','/api/resources'), ('GET','/api/resources/7/schedule'), ('POST','/api/bookings')])
 def test_no_token(setup, method, path):
     c, seen = setup
     kwargs = {'json': {'resource_id': 7, 'request_id': 'example'}} if method == 'POST' else {}
@@ -76,7 +75,7 @@ def test_wrong_signature(setup):
     assert c.get('/api/resources',headers={'Authorization':'Bearer '+token(other)}).status_code==401 and not seen
 
 
-def test_book_cancel(setup,key):
+def test_book(setup,key):
     import json
     c,seen=setup; h={**headers(key), 'X-User-ID':'999'}
     body={'resource_id':7,'slot_id':70,'request_id':'opaque-request-001'}
@@ -84,10 +83,6 @@ def test_book_cancel(setup,key):
     assert seen[-1].url.path == '/booking'
     assert json.loads(seen[-1].content)=={'res_id':7,'slot_id':70,'usr_id':7,'request_id':body['request_id']}
     assert seen[-1].headers['X-User-ID']=='7' and 'Authorization' not in seen[-1].headers
-    cancel={'resource_id':7,'request_id':str(uuid4())}
-    assert c.post('/api/bookings/42/cancel',headers=h,json=cancel).status_code==200
-    assert seen[-1].url.path == '/booking/42/cancel'
-    assert json.loads(seen[-1].content)==cancel and seen[-1].headers['X-User-ID']=='7'
 
 
 @pytest.mark.parametrize('body',[{'resource_id':7,'request_id':'a'}, {'resource_id':7,'slot_id':70}, {'resource_id':7,'slot_id':0,'request_id':'a'}, {'resource_id':0,'slot_id':70,'request_id':'a'}, {'resource_id':7,'slot_id':70,'request_id':' '}, {'resource_id':7,'slot_id':70,'request_id':'a','usr_id':999}, {'resource_id':7,'slot_id':70,'request_id':'a','user_id':999}])
@@ -143,7 +138,6 @@ def test_short_aliases(setup,key):
     c,seen=setup
     assert c.get('/resources',headers=headers(key)).status_code==200
     assert c.post('/booking',headers=headers(key),json={'resource_id':7,'slot_id':70,'request_id':'x'}).status_code==201
-    assert c.post('/booking/42/cancel',headers=headers(key),json={'resource_id':7,'request_id':'y'}).status_code==200
 
 
 def test_pending_response(key):
@@ -178,3 +172,10 @@ def test_catalog_preserves_slot_intervals(key):
         result = c.get('/api/resources', headers=headers(key))
         assert result.status_code == 200
         assert result.json() == catalog
+
+
+@pytest.mark.parametrize('path', ['/booking/42/cancel', '/api/bookings/42/cancel'])
+def test_cancel_route_absent(setup, key, path):
+    client, seen = setup
+    assert client.post(path, headers=headers(key)).status_code == 404
+    assert not seen

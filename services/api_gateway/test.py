@@ -66,7 +66,7 @@ def menu(client):
     while True:
         print('\n' + '='*58 + '\n TIMEBOOK | API GATEWAY\n' + '='*58)
         print(f'Сессия: user_id={user_id}' if token else 'Сессия: не авторизован')
-        print('1. Проверить Gateway\n2. Регистрация\n3. Вход\n4. Список ресурсов\n5. Бронирование\n6. Отмена\n7. Повтор последней операции\n8. Выход из аккаунта\n9. Проверка запроса без JWT\n0. Закрыть')
+        print('1. Проверить Gateway\n2. Регистрация\n3. Вход\n4. Список ресурсов\n5. Бронирование\n7. Повтор последней операции\n8. Выход из аккаунта\n9. Проверка запроса без JWT\n0. Закрыть')
         choice = input('Выберите действие: ').strip()
         if choice == '0': return
         if choice == '1': send(client, 'GET', '/health')
@@ -78,7 +78,7 @@ def menu(client):
                 print('JWT сохранён в памяти.')
         elif choice == '9': send(client, 'GET', '/api/resources')
         elif choice == '8': token = user_id = last = None; print('Локальная сессия удалена.')
-        elif choice in ('4', '5', '6', '7'):
+        elif choice in ('4', '5', '7'):
             if not token: print('Сначала войдите в аккаунт.'); continue
             if choice == '4':
                 send(client, 'GET', '/api/resources', token=token); continue
@@ -89,13 +89,10 @@ def menu(client):
                 try:
                     resource_id = int(input('resource_id (res_id из списка): '))
                     if resource_id <= 0: raise ValueError
-                    if choice == '6':
-                        booking_id = int(input('booking_id: '))
-                        if booking_id <= 0: raise ValueError
                 except ValueError:
                     print('Введите положительное целое число.'); continue
                 body = {'resource_id': resource_id, 'request_id': str(uuid4())}
-                path = '/api/bookings' if choice == '5' else f'/api/bookings/{booking_id}/cancel'
+                path = '/api/bookings'
                 last = (path, body.copy())
             r = send(client, 'POST', path, body, token)
             if r is not None and r.is_success:

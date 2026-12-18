@@ -29,9 +29,8 @@ Auth Service должен быть настроен и иметь пару RSA-�
 | GET /api/resources | TimeBook: GET /resources | да |
 | GET /api/resources/{resource_id}/schedule | TimeBook: GET /resources/{resource_id}/schedule | да |
 | POST /api/bookings | TimeBook: POST /booking | да |
-| POST /api/bookings/{booking_id}/cancel | TimeBook: POST /booking/{booking_id}/cancel | да |
 
-Короткие маршруты `/auth/register`, `/auth/login`, `/resources`, `/booking`, `/booking/{booking_id}/cancel` также поддерживаются Gateway (тот же формат клиентского тела). Старые маршруты тренеров и истории удалены. Для защищённых запросов: `Authorization: Bearer <JWT>`.
+Короткие маршруты `/auth/register`, `/auth/login`, `/resources`, `/booking` также поддерживаются Gateway (тот же формат клиентского тела). Старые маршруты тренеров и истории удалены. Для защищённых запросов: `Authorization: Bearer <JWT>`.
 
 Регистрация и вход используют JSON `{"login":"demo","password":"TestPassword123"}`. Auth Service выпускает JWT, Gateway возвращает его и HTTP-код без изменения.
 
@@ -39,7 +38,7 @@ Auth Service должен быть настроен и иметь пару RSA-�
 
 Клиентское тело для создания: `{"resource_id":7,"slot_id":70,"request_id":"unique-request"}`. Gateway преобразует его в `{"res_id":7,"usr_id":3,"slot_id":70,"request_id":"unique-request"}` (3 — пример ID из проверенного JWT). Ответ TimeBook, например `{"booking_id":42,"status":"confirmed"}`, передаётся без изменения.
 
-Отмена: клиент и Gateway используют `{"resource_id":7,"request_id":"another-request"}`. Ответ TimeBook, например `{"booking_id":42,"resource_id":7,"status":"cancelled"}`. Для всех защищённых запросов Gateway самостоятельно добавляет `X-User-ID`. В частности, TimeBook должен использовать этот заголовок при проверке владельца отменяемой брони. Не копируются пользовательские заголовки Authorization и X-User-ID; поля usr_id/user_id в клиентском JSON запрещены. TimeBook должен быть доступен только доверенным сервисам, иначе заголовок можно подделать при прямом обращении.
+Для всех защищённых запросов Gateway самостоятельно добавляет `X-User-ID`. Не копируются пользовательские заголовки Authorization и X-User-ID; поля usr_id/user_id в клиентском JSON запрещены. TimeBook должен быть доступен только доверенным сервисам, иначе заголовок можно подделать при прямом обращении.
 
 Идентификаторы ресурса, слота и бронирования — положительные целые до 2^63-1. `request_id` — непустая строка до 128 символов (клиент генерирует UUID). Gateway не изменяет её и не делает скрытых повторов. При тайм-ауте POST возвращается 503 с неизвестным результатом; повторять следует исходный запрос с тем же request_id. Ответы TimeBook, в том числе 202 и Retry-After, сохраняются. Заглушка не выполняет реальные операции.
 
