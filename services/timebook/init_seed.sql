@@ -51,3 +51,24 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     retry_after INTEGER NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+INSERT INTO resources (res_id, title, migrating)
+VALUES
+    (7, 'Yoga', FALSE),
+    (8, 'Functional Training', FALSE),
+    (9, 'Pilates', FALSE)
+ON CONFLICT (res_id) DO NOTHING;
+
+INSERT INTO slots (slot_id, res_id, slot_date, slot_time, capacity)
+VALUES
+    (70, 7, DATE '2026-12-20', '10:00-11:00', 1),
+    (71, 7, DATE '2026-12-20', '12:00-13:00', 2),
+    (80, 8, DATE '2026-12-20', '14:00-15:00', 3),
+    (90, 9, DATE '2026-12-20', '16:00-17:00', 2)
+ON CONFLICT (slot_id) DO NOTHING;
+
+INSERT INTO slot_seats (slot_id, seat_no, state)
+SELECT s.slot_id, gs.seat_no, 'free'
+FROM slots s
+CROSS JOIN LATERAL generate_series(1, s.capacity) AS gs(seat_no)
+ON CONFLICT (slot_id, seat_no) DO NOTHING;
