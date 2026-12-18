@@ -1,0 +1,242 @@
+name: timebook-local
+
+x-postgres: &postgres
+  image: postgres:16
+  restart: "no"
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+    interval: 3s
+    timeout: 3s
+    retries: 60
+  networks: [backend]
+
+x-timebook: &timebook
+  build: ./services/timebook
+  volumes:
+    - ./runtime:/cluster:ro
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8001/health',timeout=2)"]
+    interval: 3s
+    timeout: 4s
+    retries: 30
+  networks: [backend]
+
+services:
+  auth_db:
+    <<: *postgres
+    environment:
+      POSTGRES_USER: auth_user
+      POSTGRES_PASSWORD: local_auth
+      POSTGRES_DB: auth_db
+    volumes:
+      - auth_data:/var/lib/postgresql/data
+
+  auth_service:
+    build: ./services/auth_service
+    entrypoint: ["sh", "/docker/start_auth.sh"]
+    environment:
+      AUTH_DATABASE_URL: postgresql://auth_user:local_auth@auth_db:5432/auth_db
+      JWT_TTL_SECONDS: "${JWT_TTL_SECONDS:-1800}"
+    volumes:
+      - auth_keys:/app/keys
+      - jwt_public:/public
+      - ./services/docker/start_auth.sh:/docker/start_auth.sh:ro
+    depends_on:
+      auth_db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8002/health',timeout=2)"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+    networks: [backend]
+
+  shard_1_master:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_primary.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_1
+      SHARD_ID: shard_1
+      BOOKING_ID_START: "1"
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_1_master
+    volumes:
+      - shard_1_master_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_primary.sh:/docker/start_primary.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+      - ./services/docker/init_primary.sh:/docker-entrypoint-initdb.d/10-seed.sh:ro
+      - ./services/timebook/init_seed.sql:/seed/init_seed.sql:ro
+
+  shard_1_replica:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_replica.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_1
+      PRIMARY_HOST: shard_1_master
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_1_replica
+    volumes:
+      - shard_1_replica_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_replica.sh:/docker/start_replica.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+    depends_on:
+      shard_1_master:
+        condition: service_healthy
+
+  shard_2_master:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_primary.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_2
+      SHARD_ID: shard_2
+      BOOKING_ID_START: "1000001"
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_2_master
+    volumes:
+      - shard_2_master_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_primary.sh:/docker/start_primary.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+      - ./services/docker/init_primary.sh:/docker-entrypoint-initdb.d/10-seed.sh:ro
+      - ./services/timebook/init_seed.sql:/seed/init_seed.sql:ro
+
+  shard_2_replica:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_replica.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_2
+      PRIMARY_HOST: shard_2_master
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_2_replica
+    volumes:
+      - shard_2_replica_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_replica.sh:/docker/start_replica.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+    depends_on:
+      shard_2_master:
+        condition: service_healthy
+
+  shard_3_master:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_primary.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_3
+      SHARD_ID: shard_3
+      BOOKING_ID_START: "2000001"
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_3_master
+    volumes:
+      - shard_3_master_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_primary.sh:/docker/start_primary.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+      - ./services/docker/init_primary.sh:/docker-entrypoint-initdb.d/10-seed.sh:ro
+      - ./services/timebook/init_seed.sql:/seed/init_seed.sql:ro
+
+  shard_3_replica:
+    <<: *postgres
+    entrypoint: ["bash", "/docker/start_replica.sh"]
+    environment:
+      POSTGRES_USER: timebook_user
+      POSTGRES_PASSWORD: local_timebook
+      POSTGRES_DB: timebook_shard_3
+      PRIMARY_HOST: shard_3_master
+      PGDATA: /var/lib/postgresql/data/pgdata
+      NODE_NAME: shard_3_replica
+    volumes:
+      - shard_3_replica_data:/var/lib/postgresql/data
+      - ./runtime:/cluster:ro
+      - ./services/docker/start_replica.sh:/docker/start_replica.sh:ro
+      - ./services/docker/rejoin.sh:/docker/rejoin.sh:ro
+    depends_on:
+      shard_3_master:
+        condition: service_healthy
+
+  timebook_1:
+    <<: *timebook
+    environment:
+      TIMEBOOK_INSTANCE_ID: timebook-1
+      TIMEBOOK_CONFIG_FILE: /cluster/config.json
+    depends_on:
+      shard_1_replica:
+        condition: service_healthy
+      shard_2_replica:
+        condition: service_healthy
+      shard_3_replica:
+        condition: service_healthy
+
+  timebook_2:
+    <<: *timebook
+    environment:
+      TIMEBOOK_INSTANCE_ID: timebook-2
+      TIMEBOOK_CONFIG_FILE: /cluster/config.json
+    depends_on:
+      shard_1_replica:
+        condition: service_healthy
+      shard_2_replica:
+        condition: service_healthy
+      shard_3_replica:
+        condition: service_healthy
+
+  api_gateway:
+    build: ./services/api_gateway
+    environment:
+      AUTH_URL: http://auth_service:8002
+      TIMEBOOK_URLS: http://timebook_1:8001,http://timebook_2:8001
+      JWT_PUBLIC_KEY_FILE: /public/public.pem
+      RATE_LIMIT_PER_MINUTE: "${RATE_LIMIT_PER_MINUTE:-120}"
+    volumes:
+      - jwt_public:/public:ro
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      auth_service:
+        condition: service_healthy
+      timebook_1:
+        condition: service_healthy
+      timebook_2:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/health',timeout=2)"]
+      interval: 3s
+      timeout: 4s
+      retries: 30
+    networks: [frontend, backend]
+
+  client:
+    build: ./services/client
+    profiles: [client]
+    stdin_open: true
+    tty: true
+    environment:
+      GATEWAY_URL: http://api_gateway:8000
+    networks: [frontend]
+
+networks:
+  frontend:
+  backend:
+    internal: true
+
+volumes:
+  auth_data:
+  auth_keys:
+  jwt_public:
+  shard_1_master_data:
+  shard_1_replica_data:
+  shard_2_master_data:
+  shard_2_replica_data:
+  shard_3_master_data:
+  shard_3_replica_data:

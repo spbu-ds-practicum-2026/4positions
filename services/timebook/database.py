@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 from dataclasses import dataclass
+from time import monotonic, sleep
 from datetime import datetime, timedelta
 import logging
 import psycopg
@@ -76,12 +78,13 @@ class ShardRepository:
         if booking_id_start is not None:
             self.booking_id_start = booking_id_start
 
-    def _connect(self, dsn: str):
+    def _connect(self, dsn: str, *, read_only: bool = False):
         try:
             return psycopg.connect(
                 dsn,
-                connect_timeout=3,
-                options="-c statement_timeout=5000 -c lock_timeout=4000",
+                connect_timeout=2 if read_only else 3,
+                options=("-c statement_timeout=2000 -c lock_timeout=1500" if read_only else
+                         "-c statement_timeout=5000 -c lock_timeout=4000"),
             )
         except psycopg.Error as exc:
             logger.warning(
@@ -91,6 +94,41 @@ class ShardRepository:
                 redact_dsn(dsn),
             )
             raise ShardUnavailable(f"Shard {self.shard_id} connection failed") from exc
+
+    def _sync_replica_ready(self, conn, lsn=None) -> bool:
+        # A standby must actually participate in synchronous replication.
+        # The LSN check also covers cancelled synchronous COMMIT waits.
+        row = conn.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM pg_stat_replication
+                WHERE state = 'streaming' AND sync_state IN ('sync', 'quorum')
+                  AND flush_lsn IS NOT NULL
+                  AND (%s::pg_lsn IS NULL OR flush_lsn >= %s::pg_lsn)
+            )
+            """,
+            (lsn, lsn),
+        ).fetchone()
+        return bool(row[0])
+
+    @contextmanager
+    def _write_connection(self):
+        with self._connect(self.master_dsn) as conn:
+            conn.autocommit = True
+            if conn.execute("SELECT pg_is_in_recovery()").fetchone()[0]:
+                raise ShardUnavailable(f"Shard {self.shard_id} master is in recovery")
+            if self.replica_dsn and not self._sync_replica_ready(conn):
+                raise ShardUnavailable(f"Shard {self.shard_id} has no synchronous replica")
+            with conn.transaction():
+                conn.execute("SET LOCAL synchronous_commit = 'on'")
+                yield conn
+            if self.replica_dsn:
+                lsn = conn.execute("SELECT pg_current_wal_flush_lsn()").fetchone()[0]
+                deadline = monotonic() + 2
+                while not self._sync_replica_ready(conn, lsn):
+                    if monotonic() >= deadline:
+                        raise ShardUnavailable(f"Shard {self.shard_id} commit not confirmed by replica")
+                    sleep(0.05)
 
     def initialize(self) -> None:
         ddl = f"""
@@ -221,7 +259,14 @@ class ShardRepository:
         ).fetchone()
         if seat and seat["state"] == "reserved":
             lock_key = f"seat:{int(slot_id)}:{int(seat['seat_no'])}"
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+            now = self._clock_now(cur)
+            if seat["reserved_until"] is not None and seat["reserved_until"] > now:
+                return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
+            locked = cur.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked", (lock_key,)
+            ).fetchone()
+            if not locked["locked"]:
+                return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
             now = self._clock_now(cur)
             fresh_idem = cur.execute(
                 "SELECT * FROM idempotency_keys WHERE request_id = %s",
@@ -253,7 +298,7 @@ class ShardRepository:
     def _read_with_fallback(self, sql: str, params: tuple = (), prefer_replica: bool = True) -> list[dict]:
         dsn = self.replica_dsn if (prefer_replica and self.replica_dsn) else self.master_dsn
         try:
-            with self._connect(dsn) as conn:
+            with self._connect(dsn, read_only=True) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     rows = cur.execute(sql, params).fetchall()
             logger.info(
@@ -266,7 +311,7 @@ class ShardRepository:
         except (ShardUnavailable, psycopg.Error):
             if prefer_replica and self.replica_dsn and self.replica_dsn != self.master_dsn:
                 try:
-                    with self._connect(self.master_dsn) as conn:
+                    with self._connect(self.master_dsn, read_only=True) as conn:
                         with conn.cursor(row_factory=dict_row) as cur:
                             rows = cur.execute(sql, params).fetchall()
                     logger.info(
@@ -289,14 +334,10 @@ class ShardRepository:
         return self._read_with_fallback(sql, prefer_replica=prefer_replica)
 
     def get_schedule(self, res_id: int, prefer_replica: bool = True) -> list[dict]:
-        check_sql = "SELECT res_id FROM resources WHERE res_id = %s"
-        if not self._read_with_fallback(check_sql, (res_id,), prefer_replica=prefer_replica):
-            raise ResourceNotFound()
-
         sql = """
         SELECT
             sl.slot_id,
-            sl.res_id,
+            r.res_id,
             to_char(sl.slot_date, 'YYYY-MM-DD') AS date,
             sl.slot_time AS time,
             sl.capacity,
@@ -304,13 +345,17 @@ class ShardRepository:
                 WHERE s.state = 'free'
                    OR (s.state = 'reserved' AND s.reserved_until <= clock_timestamp())
             ) AS free_seats
-        FROM slots sl
+        FROM resources r
+        LEFT JOIN slots sl ON sl.res_id = r.res_id
         LEFT JOIN slot_seats s ON s.slot_id = sl.slot_id
-        WHERE sl.res_id = %s
-        GROUP BY sl.slot_id, sl.res_id, sl.slot_date, sl.slot_time, sl.capacity
+        WHERE r.res_id = %s
+        GROUP BY sl.slot_id, r.res_id, sl.slot_date, sl.slot_time, sl.capacity
         ORDER BY sl.slot_date, sl.slot_time, sl.slot_id
         """
-        return self._read_with_fallback(sql, (res_id,), prefer_replica=prefer_replica)
+        rows = self._read_with_fallback(sql, (res_id,), prefer_replica=prefer_replica)
+        if not rows:
+            raise ResourceNotFound()
+        return [row for row in rows if row["slot_id"] is not None]
 
     def create_booking(
         self,
@@ -325,7 +370,7 @@ class ShardRepository:
 
         req_lock = f"idem:{request_id}"
         try:
-            with self._connect(self.master_dsn) as conn:
+            with self._write_connection() as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     locked = cur.execute(
                         "SELECT pg_try_advisory_xact_lock(hashtext(%s)) AS locked",
@@ -343,6 +388,7 @@ class ShardRepository:
                             raise IdempotencyConflict("request_id reused for different payload")
                         return self._finalize_existing_idem(cur, idem)
 
+                    cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", (f"res:{res_id}",))
                     res = cur.execute(
                         "SELECT res_id, migrating FROM resources WHERE res_id = %s",
                         (res_id,),
@@ -449,7 +495,7 @@ class ShardRepository:
                         (request_id, res_id, slot_id, user_id, request_hash, Jsonb({"status": "processing"})),
                     )
 
-            with self._connect(self.master_dsn) as conn:
+            with self._write_connection() as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     seat_lock = f"seat:{slot_id}:{chosen_seat}"
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (seat_lock,))

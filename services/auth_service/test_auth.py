@@ -152,7 +152,7 @@ def test_gateway_rejects_expired_login_token():
     from uuid import uuid4
 
     credentials = {**CREDS, 'login': 'expiry_' + uuid4().hex}
-    with httpx.Client(base_url=os.environ['TEST_GATEWAY_URL'], timeout=10) as client:
+    with httpx.Client(base_url=os.environ['TEST_GATEWAY_URL'], timeout=10, trust_env=False) as client:
         assert client.post('/api/auth/register', json=credentials).is_success
         login = client.post('/api/auth/login', json=credentials)
         assert login.status_code == 200

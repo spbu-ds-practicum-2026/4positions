@@ -2,22 +2,11 @@
 
 Самостоятельный сервис FastAPI. Использует HTTP/JSON, проверяет JWT RS256 локально публичным ключом Auth Service, распределяет запросы между экземплярами TimeBook по Round Robin. База данных Gateway не нужна.
 
-## Запуск (Windows PowerShell, из корня 4positions)
+## Запуск
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install -r api_gateway/requirements.txt
-```
+Общий стенд запускается из корня проекта через Docker Compose, см. [README-Docker.md](../../README-Docker.md). Gateway получает публичный ключ Auth Service и адреса двух настоящих экземпляров TimeBook. Swagger доступен по http://127.0.0.1:8000/docs.
 
-В отдельных терминалах:
-
-```powershell
-.\.venv\Scripts\python.exe auth_service/main.py
-.\.venv\Scripts\python.exe api_gateway/main.py
-.\.venv\Scripts\python.exe api_gateway/mock_timebook.py
-.\.venv\Scripts\python.exe api_gateway/test.py
-```
-
-Auth Service должен быть настроен и иметь пару RSA-ключей. Gateway по умолчанию использует `../auth_service/keys/public.pem` относительно собственной папки. Приватный ключ Gateway не нужен. При необходимости скопируйте `.env.example` в `.env` рядом с `main.py` и измените адреса и путь к публичному ключу. `TIMEBOOK_URLS` — список адресов через запятую. Сервер слушает 127.0.0.1:8000. Swagger: http://127.0.0.1:8000/docs.
+Для запуска вне Docker скопируйте `.env.example` в `.env`, укажите доступные адреса Auth Service и TimeBook, путь к публичному ключу и запустите `python main.py` из этой папки. Приватный ключ Gateway не нужен.
 
 ## Контракт
 
@@ -40,17 +29,17 @@ Auth Service должен быть настроен и иметь пару RSA-�
 
 Для всех защищённых запросов Gateway самостоятельно добавляет `X-User-ID`. Не копируются пользовательские заголовки Authorization и X-User-ID; поля usr_id/user_id в клиентском JSON запрещены. TimeBook должен быть доступен только доверенным сервисам, иначе заголовок можно подделать при прямом обращении.
 
-Идентификаторы ресурса, слота и бронирования — положительные целые до 2^63-1. `request_id` — непустая строка до 128 символов (клиент генерирует UUID). Gateway не изменяет её и не делает скрытых повторов. При тайм-ауте POST возвращается 503 с неизвестным результатом; повторять следует исходный запрос с тем же request_id. Ответы TimeBook, в том числе 202 и Retry-After, сохраняются. Заглушка не выполняет реальные операции.
+Идентификаторы ресурса, слота и бронирования — положительные целые до 2^63-1. `request_id` — непустая строка до 128 символов (клиент генерирует UUID). Gateway не изменяет её и не делает скрытых повторов POST. При ошибке подключения GET может быть направлен другому экземпляру TimeBook. При тайм-ауте POST возвращается 503 с неизвестным результатом; повторять следует исходный запрос с тем же request_id. Ответы TimeBook, в том числе 202 и Retry-After, сохраняются.
 
 ## Тесты
 
 Из папки api_gateway:
 
 ```powershell
-..\.venv\Scripts\python.exe -m pytest -v test_gateway.py
+python -m pytest -v test_gateway.py
 ```
 
-Тесты используют MockTransport и не требуют запущенных серверов. Консольный клиент `test.py` работает с настоящим HTTP Gateway, для повтора последней операции сохраняет её параметры в памяти текущей сессии. Для заглушки используйте res_id 7 или 8 и booking_id 42.
+Тесты используют MockTransport и не требуют запущенных серверов. Консольный клиент `test.py` работает с настоящим HTTP Gateway, для повтора последней операции сохраняет её параметры в памяти текущей сессии. Для сквозного теста используйте `services/docker/scripts/check_local.py` из корня проекта.
 
 ## Ограничение частоты запросов
 
