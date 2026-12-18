@@ -1,0 +1,23 @@
+{
+  "vnodes_per_shard": 100,
+  "shards": {
+    "shard_1": {
+      "master_dsn": "postgresql://timebook_user:local_timebook@shard_1_master:5432/timebook_shard_1",
+      "replica_dsn": "postgresql://timebook_user:local_timebook@shard_1_replica:5432/timebook_shard_1",
+      "write_enabled": true,
+      "booking_id_start": 1
+    },
+    "shard_2": {
+      "master_dsn": "postgresql://timebook_user:local_timebook@shard_2_master:5432/timebook_shard_2",
+      "replica_dsn": "postgresql://timebook_user:local_timebook@shard_2_replica:5432/timebook_shard_2",
+      "write_enabled": true,
+      "booking_id_start": 1000001
+    },
+    "shard_3": {
+      "master_dsn": "postgresql://timebook_user:local_timebook@shard_3_master:5432/timebook_shard_3",
+      "replica_dsn": "postgresql://timebook_user:local_timebook@shard_3_replica:5432/timebook_shard_3",
+      "write_enabled": true,
+      "booking_id_start": 2000001
+    }
+  }
+}
