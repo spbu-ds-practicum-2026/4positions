@@ -18,9 +18,9 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
 if __package__:
-    from .models import Credentials, TokenResponse, CreateBooking, CancelBooking, verify_token, safe_validation_error
+    from .models import Credentials, TokenResponse, CreateBooking, verify_token, safe_validation_error
 else:
-    from models import Credentials, TokenResponse, CreateBooking, CancelBooking, verify_token, safe_validation_error
+    from models import Credentials, TokenResponse, CreateBooking, verify_token, safe_validation_error
 
 ROOT = Path(__file__).resolve().parent
 PositiveID = Annotated[int, ApiPath(gt=0, le=2**63 - 1)]
@@ -139,11 +139,6 @@ def create_app(public_key=None, auth_url=None, timebook_urls=None, transport=Non
                              body={'res_id': body.resource_id, 'slot_id': body.slot_id, 'usr_id': user_id,
                                    'request_id': body.request_id})
 
-    @app.post('/booking/{booking_id}/cancel', include_in_schema=False)
-    @app.post('/api/bookings/{booking_id}/cancel')
-    async def cancel(request: Request, booking_id: PositiveID, body: CancelBooking, user_id: UserID):
-        return await forward(request, f'/booking/{booking_id}/cancel', method='POST', user_id=user_id,
-                             body=body.model_dump(mode='json'))
     return app
 
 if __name__ == '__main__':

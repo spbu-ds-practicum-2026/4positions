@@ -12,11 +12,6 @@ class BookingRequest(BaseModel):
     usr_id: Annotated[int, Field(gt=0)]
     request_id: str
 
-class CancelRequest(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    resource_id: Annotated[int, Field(gt=0)]
-    request_id: str
-
 @app.get('/resources')
 def resources():
     return {'items': [{'res_id': 7, 'date': '2026-12-01', 'time': '10:00-11:00'},
@@ -39,10 +34,6 @@ def book(body: BookingRequest, x_user_id: int = Header(gt=0)):
     if body.slot_id != body.res_id * 10:
         raise HTTPException(404, detail='slot_not_found')
     return {'booking_id': 42, 'status': 'confirmed'}
-
-@app.post('/booking/{booking_id}/cancel')
-def cancel(booking_id: int, body: CancelRequest, x_user_id: int = Header(gt=0)):
-    return {'booking_id': booking_id, 'resource_id': body.resource_id, 'status': 'cancelled'}
 
 if __name__ == '__main__':
     import argparse
