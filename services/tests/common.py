@@ -30,6 +30,9 @@ def step(number, total, title):
 def expect(label, actual, expected):
     if actual != expected:
         raise ScenarioFailed(f"{label}. Ожидалось: {expected!r}, получено: {actual!r}")
+
+
+def passed(label):
     show(f"Проверка: {label} — ПРОЙДЕНО")
 
 
@@ -65,8 +68,8 @@ class Cluster:
     def request(self, method, path, description, expected_status, *, body=None, token=None):
         show(f"Запрос: {description}")
         status, payload = call(self.base_url, method, path, body=body, token=token)
-        show(f"Ответ: HTTP {status}")
         if status != expected_status:
+            show(f"Ответ: HTTP {status}")
             if isinstance(payload, dict):
                 payload = {key: value for key, value in payload.items() if key != "access_token"}
             show(f"Данные ответа: {payload}")

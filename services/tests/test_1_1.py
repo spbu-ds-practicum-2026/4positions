@@ -5,7 +5,7 @@ import re
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from .common import ScenarioFailed, expect, show, step
+from .common import ScenarioFailed, expect, passed, show, step
 from services.timebook.hashing import load_cluster_config
 
 
@@ -41,8 +41,8 @@ def schedule(cluster, token, resource_id, slot_id, title, shard_id, replica_dsn,
     event = re.search(r"op=(\S+) instance=(\S+) shard=(\S+) dsn=(\S+)", events[0])
     if event is None:
         raise ScenarioFailed(f"Не удалось разобрать запись журнала: {events[0]}")
-    operation, instance, shard, dsn = event.groups()
-    show(f"Источник чтения по журналу: {urlsplit(dsn).hostname} ({instance}, {shard})")
+    operation, _, shard, dsn = event.groups()
+    show(f"Источник чтения: {urlsplit(dsn).hostname} ({shard})")
     expect("шард чтения", shard, shard_id)
     expect("чтение без перехода на мастер", operation, "read")
     expect("адрес узла чтения", urlsplit(dsn).hostname, urlsplit(replica_dsn).hostname)
@@ -81,17 +81,17 @@ def run(cluster):
     catalog = cluster.request("GET", "/api/resources", "каталог тренировок", 200, token=token)
     resources = {item["res_id"]: item["title"] for item in catalog["items"]}
     show("Ответ: " + ", ".join(f"{key} — {title}" for key, title in resources.items()))
-    show(f"Каталог частичный: {catalog.get('partial')}")
     expect("каталог полный", catalog.get("partial"), False)
     expect("тренировка присутствует в каталоге", RESOURCE in resources, True)
     title = resources[RESOURCE]
     schedule(cluster, token, RESOURCE, SLOT, title, shard_id, endpoints.replica_dsn, 1)
+    passed("регистрация, вход и одно свободное место")
 
     step(2, 4, "Бронирование при задержке реплики")
     try:
         cluster.sql(replica, database, "SELECT pg_wal_replay_pause()")
-        state = cluster.wait_sql(replica, database, PAUSE_STATE, "paused")
-        show(f"Состояние применения WAL на {replica}: {state}")
+        cluster.wait_sql(replica, database, PAUSE_STATE, "paused")
+        show(f"Действие: применение WAL на {replica} приостановлено")
         expect("реплика продолжает синхронно принимать WAL",
                cluster.sql(master, database, SYNC_READY), "t")
 
@@ -101,7 +101,9 @@ def run(cluster):
                                     f"пользователь {user_id}, заявка {body['request_id']}",
                                     201, token=token, body=body)
         booking_id = confirmed.get("booking_id")
-        show(f"Ответ: статус — {confirmed.get('status')}, номер брони {booking_id}")
+        status = confirmed.get("status")
+        description = "бронь подтверждена" if status == "confirmed" else f"статус — {status}"
+        show(f"Ответ: {description}, номер брони {booking_id}")
         expect("бронирование подтверждено", confirmed.get("status"), "confirmed")
         expect("получен номер брони", isinstance(booking_id, int) and booking_id > 0, True)
 
@@ -121,19 +123,22 @@ def run(cluster):
             SELECT EXISTS (SELECT 1 FROM pg_stat_replication
                            WHERE sync_state IN ('sync', 'quorum') AND flush_lsn >= '{target_lsn}'::pg_lsn)
         """, "t")
-        show(f"Реплика подтвердила получение WAL мастера ({target_lsn}).")
+        passed("бронь сохранена на мастере и подтверждена репликой")
 
         step(3, 4, "Расписание при задержке реплики")
         expect("применение WAL всё ещё приостановлено",
                cluster.sql(replica, database, PAUSE_STATE), "paused")
         schedule(cluster, token, RESOURCE, SLOT, title, shard_id, endpoints.replica_dsn, 1)
+        passed("реплика показывает прежние данные")
     finally:
         step(4, 4, "Расписание после обновления реплики")
         cluster.sql(replica, database, "SELECT pg_wal_replay_resume()")
-        state = cluster.wait_sql(replica, database, PAUSE_STATE, "not paused")
-        show(f"Состояние применения WAL на {replica}: {state}")
+        cluster.wait_sql(replica, database, PAUSE_STATE, "not paused")
+        show("Действие: применение WAL возобновлено")
 
     caught_up = cluster.wait_sql(replica, database,
                                  f"SELECT pg_last_wal_replay_lsn() >= '{target_lsn}'::pg_lsn", "t")
     expect(f"реплика применила WAL до {target_lsn}", caught_up, "t")
+    show("Реплика: догнала мастер")
     schedule(cluster, token, RESOURCE, SLOT, title, shard_id, endpoints.replica_dsn, 0)
+    passed("расписание обновилось")
