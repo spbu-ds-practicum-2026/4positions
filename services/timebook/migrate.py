@@ -1,19 +1,115 @@
 import argparse
+import os
+import time
 from pathlib import Path
 import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 if __package__:
-    from .hashing import load_cluster_config
+    from .hashing import ConsistentHashRing, load_cluster_config
 else:
-    from hashing import load_cluster_config
+    from hashing import ConsistentHashRing, load_cluster_config
+
+
+def atomic_replace_config(source_config: Path, target_config: Path) -> None:
+    tmp_path = target_config.with_name(f".{target_config.name}.tmp")
+    tmp_path.write_text(source_config.read_text(encoding="utf-8"), encoding="utf-8")
+    os.replace(tmp_path, target_config)
+
+
+def wait_and_expire_reservations(
+    source_dsn: str,
+    res_id: int,
+    poll_interval: float = 0.2,
+    timeout: float = 35.0,
+) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        with psycopg.connect(source_dsn) as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                expired = cur.execute(
+                    """
+                    SELECT s.slot_id, s.seat_no, s.reserved_request_id
+                    FROM slot_seats s
+                    JOIN slots sl ON sl.slot_id = s.slot_id
+                    WHERE sl.res_id = %s
+                      AND s.state = 'reserved'
+                      AND s.reserved_until IS NOT NULL
+                      AND s.reserved_until <= clock_timestamp()
+                    """,
+                    (res_id,),
+                ).fetchall()
+                for row in expired:
+                    lock_key = f"seat:{row['slot_id']}:{row['seat_no']}"
+                    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (lock_key,))
+                    cur.execute(
+                        """
+                        UPDATE slot_seats
+                        SET state = 'free',
+                            reserved_by_user = NULL,
+                            reserved_request_id = NULL,
+                            reserved_until = NULL
+                        WHERE slot_id = %s AND seat_no = %s AND state = 'reserved'
+                        """,
+                        (row["slot_id"], row["seat_no"]),
+                    )
+                    if row["reserved_request_id"]:
+                        cur.execute(
+                            """
+                            UPDATE idempotency_keys
+                            SET state = 'completed',
+                                status_code = 409,
+                                response_body = %s,
+                                retry_after = NULL,
+                                updated_at = clock_timestamp()
+                            WHERE request_id = %s AND state = 'processing'
+                            """,
+                            (Jsonb({"detail": "reservation_expired"}), row["reserved_request_id"]),
+                        )
+
+                active = cur.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM slot_seats s
+                    JOIN slots sl ON sl.slot_id = s.slot_id
+                    WHERE sl.res_id = %s
+                      AND s.state = 'reserved'
+                      AND (s.reserved_until IS NULL OR s.reserved_until > clock_timestamp())
+                    """,
+                    (res_id,),
+                ).fetchone()
+        if not active or int(active["cnt"]) == 0:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Active reservation timeout for resource {res_id}")
+        time.sleep(poll_interval)
+
+
+def find_resources_to_migrate(old_endpoints: dict, new_ring: ConsistentHashRing) -> list[tuple[int, str, str]]:
+    plan: list[tuple[int, str, str]] = []
+    seen: set[int] = set()
+    for shard_id, ep in old_endpoints.items():
+        with psycopg.connect(ep.master_dsn) as conn:
+            rows = conn.execute("SELECT res_id FROM resources ORDER BY res_id").fetchall()
+        for (res_id,) in rows:
+            rid = int(res_id)
+            if rid in seen:
+                continue
+            seen.add(rid)
+            target_shard = new_ring.get_shard(rid)
+            if target_shard != shard_id:
+                plan.append((rid, shard_id, target_shard))
+    return plan
 
 
 def migrate_resource(source_dsn: str, target_dsn: str, res_id: int, delete_source: bool = True) -> None:
     with psycopg.connect(source_dsn) as src_conn:
+        src_conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"res:{res_id}",))
         src_conn.execute("UPDATE resources SET migrating = TRUE WHERE res_id = %s", (res_id,))
         src_conn.commit()
+
+    wait_and_expire_reservations(source_dsn, res_id)
 
     with psycopg.connect(source_dsn) as src_conn, psycopg.connect(target_dsn) as dst_conn:
         with src_conn.cursor(row_factory=dict_row) as s_cur:
@@ -142,10 +238,34 @@ def migrate_resource(source_dsn: str, target_dsn: str, res_id: int, delete_sourc
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--resource-id", type=int, required=True)
+    parser.add_argument("--config", type=Path)
+    parser.add_argument("--resource-id", type=int)
+    parser.add_argument("--old-config", type=Path)
+    parser.add_argument("--new-config", type=Path)
+    parser.add_argument("--apply-config", action="store_true")
     parser.add_argument("--keep-source", action="store_true")
     args = parser.parse_args()
+
+    if args.old_config and args.new_config:
+        _, old_endpoints = load_cluster_config(args.old_config)
+        new_ring, new_endpoints = load_cluster_config(args.new_config)
+        plan = find_resources_to_migrate(old_endpoints, new_ring)
+        for res_id, src_shard, dst_shard in plan:
+            migrate_resource(
+                old_endpoints[src_shard].master_dsn,
+                new_endpoints[dst_shard].master_dsn,
+                res_id,
+                delete_source=not args.keep_source,
+            )
+            print(f"migrated res_id={res_id} {src_shard} -> {dst_shard}")
+        if args.apply_config:
+            atomic_replace_config(args.new_config, args.old_config)
+            print(f"config updated: {args.old_config}")
+        print(f"done: {len(plan)} resources migrated")
+        return 0
+
+    if not args.config or args.resource_id is None:
+        parser.error("Provide either (--config and --resource-id) or (--old-config and --new-config)")
 
     ring, endpoints = load_cluster_config(args.config)
     target_shard = ring.get_shard(args.resource_id)

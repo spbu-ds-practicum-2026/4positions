@@ -32,6 +32,7 @@ else:
 
 ROOT = Path(__file__).resolve().parent
 PositiveID = Annotated[int, ApiPath(gt=0, le=2**63 - 1)]
+SCATTER_TIMEOUT_SECONDS = 7.5
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 
@@ -56,7 +57,8 @@ def create_app(
 ) -> FastAPI:
     instance_id = os.getenv("TIMEBOOK_INSTANCE_ID", "timebook-1")
     cfg_file = config_path or Path(os.getenv("TIMEBOOK_CONFIG_FILE", str(ROOT / "config.json")))
-    if ring is None or repositories is None:
+    reload_config = ring is None or repositories is None
+    if reload_config:
         loaded_ring, endpoints = load_cluster_config(cfg_file)
         ring = loaded_ring
         repositories = {
@@ -75,37 +77,31 @@ def create_app(
         for repo in repositories.values():
             repo.initialize()
 
-    app = FastAPI(title="TimeBook Service", version="0.4.0")
+    app = FastAPI(title="TimeBook Service", version="0.3.0")
     app.state.config_path = cfg_file
     app.state.ring = ring
     app.state.repos = repositories
     app.state.instance_id = instance_id
 
     def reload_endpoints() -> None:
-        if not app.state.config_path.exists():
+        if not reload_config or not app.state.config_path.exists():
             return
         try:
             new_ring, new_endpoints = load_cluster_config(app.state.config_path)
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             return
         app.state.ring = new_ring
-        for shard_id, ep in new_endpoints.items():
-            if shard_id in app.state.repos:
-                app.state.repos[shard_id].update_endpoints(
-                    ep.master_dsn,
-                    ep.replica_dsn,
-                    ep.write_enabled,
-                    ep.booking_id_start,
-                )
-            else:
-                app.state.repos[shard_id] = ShardRepository(
-                    shard_id=ep.shard_id,
-                    master_dsn=ep.master_dsn,
-                    replica_dsn=ep.replica_dsn,
-                    write_enabled=ep.write_enabled,
-                    booking_id_start=ep.booking_id_start,
-                    instance_id=app.state.instance_id,
-                )
+        app.state.repos = {
+            shard_id: ShardRepository(
+                shard_id=ep.shard_id,
+                master_dsn=ep.master_dsn,
+                replica_dsn=ep.replica_dsn,
+                write_enabled=ep.write_enabled,
+                booking_id_start=ep.booking_id_start,
+                instance_id=app.state.instance_id,
+            )
+            for shard_id, ep in new_endpoints.items()
+        }
 
     def repo_for_resource(resource_id: int) -> ShardRepository:
         reload_endpoints()
@@ -123,9 +119,11 @@ def create_app(
 
         async def fetch_one(repo: ShardRepository):
             try:
-                rows = await asyncio.to_thread(repo.list_resources, True)
+                rows = await asyncio.wait_for(
+                    asyncio.to_thread(repo.list_resources, True), SCATTER_TIMEOUT_SECONDS
+                )
                 return True, rows
-            except ShardUnavailable:
+            except (ShardUnavailable, TimeoutError):
                 return False, []
 
         results = await asyncio.gather(*(fetch_one(r) for r in shard_repos))
@@ -144,10 +142,12 @@ def create_app(
     async def schedule(resource_id: PositiveID, x_user_id: Annotated[int, Header(gt=0)]):
         repo = repo_for_resource(resource_id)
         try:
-            slots = await asyncio.to_thread(repo.get_schedule, resource_id, True)
+            slots = await asyncio.wait_for(
+                asyncio.to_thread(repo.get_schedule, resource_id, True), SCATTER_TIMEOUT_SECONDS
+            )
         except ResourceNotFound:
             raise HTTPException(status_code=404, detail="resource_not_found")
-        except ShardUnavailable:
+        except (ShardUnavailable, TimeoutError):
             return JSONResponse(status_code=503, content={"detail": "timebook_unavailable"})
         return {"res_id": resource_id, "slots": slots}
 
