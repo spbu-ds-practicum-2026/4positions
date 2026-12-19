@@ -87,17 +87,20 @@ def booking_body(resource=7, slot=70):
 
 
 class Cluster:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, no_cache=False):
         self.runtime = runtime
         self.project = runtime.name
         self.config_path = runtime / 'config.json'
         self.controls = runtime / 'proxy'
         self.base_url = None
+        self.no_cache = no_cache
+        self.start_attempted = False
         self.compose_exe = shutil.which('docker-compose') if os.name == 'nt' else None
         self.env = {**os.environ, 'TIMEBOOK_RUNTIME_DIR': './' + runtime.relative_to(ROOT).as_posix(),
+                    'TIMEBOOK_TEST_PROJECT': self.project,
                     'TIMEBOOK_GATEWAY_PORT': '0', 'JWT_TTL_SECONDS': '1800',
                     'RATE_LIMIT_PER_MINUTE': '10000', 'COMPOSE_PROFILES': '',
-                    'COMPOSE_PARALLEL_LIMIT': '2',
+                    'COMPOSE_PARALLEL_LIMIT': '1',
                     'GOMAXPROCS': os.environ.get('GOMAXPROCS', '2'),
                     'GOMEMLIMIT': os.environ.get('GOMEMLIMIT', '96MiB')}
 
@@ -119,11 +122,24 @@ class Cluster:
     def start(self):
         show(f"Поднимаем тестовый стенд {self.project}...")
         self.controls.mkdir(exist_ok=True)
-        # Release the memory used by the build process before starting the DBs.
-        self.compose('build', 'api_gateway', 'auth_service', 'timebook_1', 'timebook_2', 'test_proxy',
-                     timeout=900, stream=True)
-        self.compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '240', 'api_gateway',
-                     timeout=900, stream=True)
+        # Build one image at a time to keep Docker/BuildKit memory usage low.
+        # Both TimeBook instances and the proxy share the same fresh image.
+        build_options = ('--no-cache',) if self.no_cache else ()
+        for service in ('api_gateway', 'auth_service', 'timebook_1', 'client'):
+            show(f'Собираем образ {service}...')
+            self.compose('build', *build_options, service, timeout=900, stream=True)
+        self.start_attempted = True
+        try:
+            self.compose('up', '-d', '--no-build', '--wait', '--wait-timeout', '240', 'api_gateway',
+                         timeout=900, stream=True)
+        except subprocess.SubprocessError:
+            show('\nСостояние и последние журналы контейнеров перед очисткой стенда:')
+            try:
+                self.compose('ps', '-a', stream=True)
+                self.compose('logs', '--no-color', '--tail', '30', stream=True)
+            except subprocess.SubprocessError:
+                pass  # Docker Engine may have stopped; keep the original error.
+            raise
         self.base_url = 'http://' + self.compose('port', 'api_gateway', '8000')
         show(f"Стенд готов. Адрес Gateway: {self.base_url}")
 
@@ -400,22 +416,30 @@ class ScopedDocker(Docker):
 
 
 @contextmanager
-def fresh_cluster():
+def fresh_cluster(*, no_cache=False):
     runtime_root = ROOT / 'runtime'
     runtime_root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='timebook-test-', dir=runtime_root) as directory:
-        cluster = Cluster(Path(directory))
+        cluster = Cluster(Path(directory), no_cache=no_cache)
         shutil.copyfile(ROOT / 'services/docker/config.template.json', cluster.config_path)
+        original_error = False
         try:
             cluster.start()
             yield cluster
+        except BaseException:
+            original_error = True
+            raise
         finally:
-            show('\nОстанавливаем тестовый стенд и освобождаем его тома.')
-            for attempt in range(3):
-                try:
-                    cluster.compose('--profile', 'migration', 'down', '--volumes', '--remove-orphans', timeout=120, stream=True)
-                    break
-                except subprocess.SubprocessError:
-                    if attempt == 2:
-                        raise
-                    time.sleep(5)
+            if cluster.start_attempted:
+                show('\nОстанавливаем тестовый стенд и освобождаем его тома.')
+                for attempt in range(3):
+                    try:
+                        cluster.compose('--profile', 'migration', 'down', '--volumes', '--remove-orphans', timeout=120, stream=True)
+                        break
+                    except subprocess.SubprocessError:
+                        if attempt == 2:
+                            show(f'Не удалось очистить стенд {cluster.project}. Проверьте Docker Desktop.')
+                            if not original_error:
+                                raise
+                        else:
+                            time.sleep(5)

@@ -35,9 +35,10 @@ def run_test(number, cluster):
 
 
 class Session:
-    def __init__(self):
+    def __init__(self, *, no_cache=False):
         self.stack = ExitStack()
         self.cluster = None
+        self.no_cache = no_cache
 
     def close(self):
         self.stack.close()
@@ -48,7 +49,8 @@ class Session:
         if isolated:
             self.close()
         if self.cluster is None:
-            self.cluster = self.stack.enter_context(fresh_cluster())
+            self.cluster = self.stack.enter_context(fresh_cluster(no_cache=self.no_cache))
+            self.no_cache = False
         result = run_test(number, self.cluster)
         if not result or isolated:
             self.close()
@@ -87,8 +89,9 @@ def main():
     options = parser.add_mutually_exclusive_group()
     options.add_argument('--test', nargs='+', choices=SCENARIOS, help='Номера сценариев тестплана')
     options.add_argument('--all', action='store_true', help='Выполнить все сценарии')
+    parser.add_argument('--no-cache', action='store_true', help='Заново собрать образы первого стенда без кеша Docker')
     args = parser.parse_args()
-    session = Session()
+    session = Session(no_cache=args.no_cache)
     try:
         if args.all:
             return 0 if session.run_all() else 1

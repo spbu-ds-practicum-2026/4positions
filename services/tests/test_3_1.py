@@ -24,7 +24,6 @@ def run(cluster):
     drop.touch()
     try:
         env = {**cluster.env, 'TEST_TOKEN': user.token, 'TEST_BODY': json.dumps(body)}
-        cluster.compose('build', 'client', timeout=180)
         output = cluster.compose('run', '--rm', '--no-deps', '-T', '-e', 'TEST_TOKEN', '-e', 'TEST_BODY',
                                  'client', 'python', '-c', CLIENT, timeout=180, env=env)
     finally:
