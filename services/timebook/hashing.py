@@ -67,7 +67,10 @@ class ConsistentHashRing:
 
 
 def load_cluster_config(config_path: Path) -> tuple[ConsistentHashRing, dict[str, ShardEndpoints]]:
-    raw = json.loads(config_path.read_text(encoding="utf-8"))
+    return parse_cluster_config(json.loads(config_path.read_text(encoding="utf-8")))
+
+
+def parse_cluster_config(raw: dict) -> tuple[ConsistentHashRing, dict[str, ShardEndpoints]]:
     vnodes = int(raw.get("vnodes_per_shard", 100))
     shards_raw = raw.get("shards") or {}
     if not shards_raw:
@@ -87,3 +90,20 @@ def load_cluster_config(config_path: Path) -> tuple[ConsistentHashRing, dict[str
 
     ring = ConsistentHashRing(list(endpoints.keys()), vnodes_per_shard=vnodes)
     return ring, endpoints
+
+
+def routing_revision(ring: ConsistentHashRing, endpoints: dict[str, ShardEndpoints]) -> str:
+    """Identify the loaded topology without exposing database credentials."""
+    topology = {
+        "vnodes_per_shard": ring.vnodes_per_shard,
+        "shards": {
+            shard_id: {
+                "master": redact_dsn(ep.master_dsn),
+                "replica": redact_dsn(ep.replica_dsn) if ep.replica_dsn else None,
+                "write_enabled": ep.write_enabled,
+                "booking_id_start": ep.booking_id_start,
+            }
+            for shard_id, ep in sorted(endpoints.items())
+        },
+    }
+    return hashlib.sha256(json.dumps(topology, sort_keys=True).encode("utf-8")).hexdigest()

@@ -378,6 +378,17 @@ class ShardRepository:
                     if not locked or not locked["locked"]:
                         return OperationOutcome(status_code=202, payload={"status": "processing"}, retry_after=2)
 
+                    # Completed results are read-only and can be returned even
+                    # while the migration holds an exclusive resource lock.
+                    idem = cur.execute(
+                        "SELECT * FROM idempotency_keys WHERE request_id = %s",
+                        (request_id,),
+                    ).fetchone()
+                    if idem and idem["state"] == "completed":
+                        if idem["request_hash"] != request_hash:
+                            raise IdempotencyConflict("request_id reused for different payload")
+                        return self._finalize_existing_idem(cur, idem)
+
                     cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", (f"res:{res_id}",))
                     res = cur.execute(
                         "SELECT res_id, migrating FROM resources WHERE res_id = %s",
@@ -385,9 +396,9 @@ class ShardRepository:
                     ).fetchone()
                     if not res:
                         raise ResourceNotFound()
-                    if res["migrating"]:
-                        raise ShardUnavailable(f"Shard {self.shard_id} resource {res_id} migrating")
 
+                    # Re-read after the resource lock: a prepared copy may
+                    # have appeared or a pending reservation may have finished.
                     idem = cur.execute(
                         "SELECT * FROM idempotency_keys WHERE request_id = %s",
                         (request_id,),
@@ -396,6 +407,12 @@ class ShardRepository:
                         if idem["request_hash"] != request_hash:
                             raise IdempotencyConflict("request_id reused for different payload")
                         return self._finalize_existing_idem(cur, idem)
+
+                    # Previously accepted requests retain their result while new
+                    # requests are blocked. No idempotency row is created for a
+                    # temporary migration refusal.
+                    if res["migrating"]:
+                        raise ShardUnavailable(f"Shard {self.shard_id} resource {res_id} migrating")
 
                     slot = cur.execute(
                         "SELECT slot_id FROM slots WHERE slot_id = %s AND res_id = %s",
@@ -487,6 +504,21 @@ class ShardRepository:
 
             with self._write_connection() as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
+                    # Do not let a delayed confirmation modify the old copy
+                    # after migration has drained the reservations and copied it.
+                    cur.execute("SELECT pg_advisory_xact_lock_shared(hashtext(%s))", (f"res:{res_id}",))
+                    idem = cur.execute(
+                        "SELECT * FROM idempotency_keys WHERE request_id = %s",
+                        (request_id,),
+                    ).fetchone()
+                    if idem is None:
+                        # The result may already have moved to another shard.
+                        raise ShardUnavailable(f"Shard {self.shard_id} request moved")
+                    if idem["request_hash"] != request_hash:
+                        raise IdempotencyConflict("request_id reused for different payload")
+                    if idem["state"] == "completed":
+                        return self._finalize_existing_idem(cur, idem)
+
                     seat_lock = f"seat:{slot_id}:{chosen_seat}"
                     cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (seat_lock,))
                     now = self._clock_now(cur)
