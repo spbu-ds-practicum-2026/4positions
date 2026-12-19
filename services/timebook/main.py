@@ -75,7 +75,7 @@ def create_app(
         for repo in repositories.values():
             repo.initialize()
 
-    app = FastAPI(title="TimeBook Service", version="0.3.0")
+    app = FastAPI(title="TimeBook Service", version="0.4.0")
     app.state.config_path = cfg_file
     app.state.ring = ring
     app.state.repos = repositories
@@ -185,7 +185,15 @@ def create_app(
                 if attempt == 0:
                     reload_endpoints()
                     continue
-                return JSONResponse(status_code=503, content={"detail": "timebook_unavailable"})
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "code": "timebook_unavailable",
+                        "result": "unknown",
+                        "retry_with_same_request_id": True,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
             except ResourceNotFound:
                 raise HTTPException(status_code=404, detail="resource_not_found")
             except SlotNotFound:
