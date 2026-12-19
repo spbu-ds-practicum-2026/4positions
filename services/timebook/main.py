@@ -18,7 +18,7 @@ if __package__:
         ShardUnavailable,
         SlotNotFound,
     )
-    from .hashing import ConsistentHashRing, load_cluster_config
+    from .hashing import ConsistentHashRing, load_cluster_config, routing_revision
 else:
     from database import (
         IdempotencyConflict,
@@ -27,7 +27,7 @@ else:
         ShardUnavailable,
         SlotNotFound,
     )
-    from hashing import ConsistentHashRing, load_cluster_config
+    from hashing import ConsistentHashRing, load_cluster_config, routing_revision
 
 
 ROOT = Path(__file__).resolve().parent
@@ -58,9 +58,11 @@ def create_app(
     instance_id = os.getenv("TIMEBOOK_INSTANCE_ID", "timebook-1")
     cfg_file = config_path or Path(os.getenv("TIMEBOOK_CONFIG_FILE", str(ROOT / "config.json")))
     reload_config = ring is None or repositories is None
+    revision = None
     if reload_config:
         loaded_ring, endpoints = load_cluster_config(cfg_file)
         ring = loaded_ring
+        revision = routing_revision(ring, endpoints)
         repositories = {
             shard_id: ShardRepository(
                 shard_id=ep.shard_id,
@@ -82,6 +84,7 @@ def create_app(
     app.state.ring = ring
     app.state.repos = repositories
     app.state.instance_id = instance_id
+    app.state.routing_revision = revision
 
     def reload_endpoints() -> None:
         if not reload_config or not app.state.config_path.exists():
@@ -103,6 +106,7 @@ def create_app(
             )
             for shard_id, ep in new_endpoints.items()
         }
+        app.state.routing_revision = routing_revision(new_ring, new_endpoints)
 
     def repo_for_resource(resource_id: int) -> ShardRepository:
         reload_endpoints()
@@ -112,6 +116,15 @@ def create_app(
     @app.get("/health")
     def health():
         return {"status": "ok", "service": "timebook", "instance": app.state.instance_id}
+
+    @app.get("/cluster/routing", include_in_schema=False)
+    async def current_routing():
+        # Acknowledge only the topology actually installed in this process.
+        reload_endpoints()
+        return JSONResponse(
+            {"instance": app.state.instance_id, "revision": app.state.routing_revision},
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/resources")
     async def resources(x_user_id: Annotated[int, Header(gt=0)]):
@@ -167,27 +180,37 @@ def create_app(
             }
         )
 
-        async def execute_once():
-            repo = repo_for_resource(body.res_id)
-            return await asyncio.to_thread(
-                repo.create_booking,
-                body.res_id,
-                body.slot_id,
-                body.usr_id,
-                body.request_id,
-                req_hash,
-            )
-
         for attempt in range(2):
+            repo = repo_for_resource(body.res_id)
             try:
-                outcome = await execute_once()
+                outcome = await asyncio.to_thread(
+                    repo.create_booking,
+                    body.res_id,
+                    body.slot_id,
+                    body.usr_id,
+                    body.request_id,
+                    req_hash,
+                )
                 break
             except ShardUnavailable:
                 if attempt == 0:
                     reload_endpoints()
                     continue
-                return JSONResponse(status_code=503, content={"detail": "timebook_unavailable", "retry_with_same_request_id": True})
+                return JSONResponse(
+                    status_code=503,
+                    content={
+                        "code": "timebook_unavailable",
+                        "result": "unknown",
+                        "retry_with_same_request_id": True,
+                    },
+                    headers={"Cache-Control": "no-store"},
+                )
             except ResourceNotFound:
+                # A request already handed to the former owner can arrive
+                # there after the source copy has been deleted. If the owner
+                # changed, repeat on the new owner with the same request ID.
+                if attempt == 0 and repo_for_resource(body.res_id).shard_id != repo.shard_id:
+                    continue
                 raise HTTPException(status_code=404, detail="resource_not_found")
             except SlotNotFound:
                 raise HTTPException(status_code=404, detail="slot_not_found")

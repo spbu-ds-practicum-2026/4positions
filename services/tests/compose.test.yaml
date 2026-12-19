@@ -1,0 +1,65 @@
+# Additional components used only by the isolated test project.
+services:
+  auth_db:
+    command: ["postgres", "-c", "shared_buffers=16MB", "-c", "max_connections=32"]
+  shard_1_master:
+    volumes:
+      - ./services/tests/test_postgres.sql:/docker-entrypoint-initdb.d/99-test-memory.sql:ro
+  shard_2_master:
+    volumes:
+      - ./services/tests/test_postgres.sql:/docker-entrypoint-initdb.d/99-test-memory.sql:ro
+  shard_3_master:
+    volumes:
+      - ./services/tests/test_postgres.sql:/docker-entrypoint-initdb.d/99-test-memory.sql:ro
+  timebook_1:
+    image: ${TIMEBOOK_TEST_PROJECT:-timebook-test}-timebook:local
+  timebook_2:
+    image: ${TIMEBOOK_TEST_PROJECT:-timebook-test}-timebook:local
+  test_proxy:
+    image: ${TIMEBOOK_TEST_PROJECT:-timebook-test}-timebook:local
+    command: ["python", "/tests/proxy.py"]
+    volumes:
+      - ./services/tests:/tests:ro
+      - ${TIMEBOOK_RUNTIME_DIR}:/cluster
+    networks: [backend, frontend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; socket.create_connection(('127.0.0.1',8001),2).close()"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+  api_gateway:
+    environment:
+      TIMEBOOK_URLS: http://test_proxy:8001,http://test_proxy:8002
+    depends_on:
+      test_proxy:
+        condition: service_healthy
+  shard_4_master:
+    extends:
+      file: compose.yaml
+      service: shard_3_master
+    profiles: [migration]
+    environment:
+      POSTGRES_DB: timebook_shard_4
+      SHARD_ID: shard_4
+      BOOKING_ID_START: "3000001"
+      NODE_NAME: shard_4_master
+    volumes:
+      - shard_4_master_data:/var/lib/postgresql/data
+      - ./services/tests/test_postgres.sql:/docker-entrypoint-initdb.d/99-test-memory.sql:ro
+  shard_4_replica:
+    extends:
+      file: compose.yaml
+      service: shard_3_replica
+    profiles: [migration]
+    environment:
+      POSTGRES_DB: timebook_shard_4
+      PRIMARY_HOST: shard_4_master
+      NODE_NAME: shard_4_replica
+    volumes:
+      - shard_4_replica_data:/var/lib/postgresql/data
+    depends_on: !override
+      shard_4_master:
+        condition: service_healthy
+volumes:
+  shard_4_master_data:
+  shard_4_replica_data:
