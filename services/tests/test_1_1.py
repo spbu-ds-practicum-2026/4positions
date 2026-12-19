@@ -65,6 +65,21 @@ def run(cluster):
     state = cluster.wait_sql(master, database, SYNC_READY, "t")
     expect("синхронная реплика подключена", state, "t")
 
+    # Восстанавливаем предусловие в тестовой БД, если ранее этот слот уже бронировали.
+    expect("применение WAL включено", cluster.sql(replica, database, PAUSE_STATE), "not paused")
+    cluster.sql(master, database, f"""
+        BEGIN;
+        DELETE FROM bookings WHERE slot_id = {SLOT};
+        DELETE FROM idempotency_keys WHERE slot_id = {SLOT};
+        UPDATE slot_seats SET state = 'free', reserved_by_user = NULL,
+            reserved_request_id = NULL, reserved_until = NULL,
+            booked_by_user = NULL, booking_id = NULL WHERE slot_id = {SLOT};
+        COMMIT;
+    """)
+    fixture_lsn = cluster.sql(master, database, "SELECT pg_current_wal_flush_lsn()")
+    cluster.wait_sql(replica, database,
+                     f"SELECT pg_last_wal_replay_lsn() >= '{fixture_lsn}'::pg_lsn", "t")
+
     login = "test_1_1_" + uuid4().hex[:12]
     credentials = {"login": login, "password": "TimeBookTestPassword123"}
     registered = cluster.request("POST", "/api/auth/register",

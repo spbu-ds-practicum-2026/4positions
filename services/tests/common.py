@@ -101,7 +101,7 @@ class Cluster:
 
 @contextmanager
 def fresh_cluster():
-    """Создаёт свои тома, порт и конфигурацию для единственного сценария."""
+    """Создаёт свои тома, порт и конфигурацию на время сеанса тестирования."""
     runtime_root = ROOT / "runtime"
     runtime_root.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="timebook-test-", dir=runtime_root) as directory:
